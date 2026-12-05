@@ -26,6 +26,7 @@ import {
 import PreviewPlayer, { type PreviewPlayerHandle } from './PreviewPlayer';
 import RenderProgressBar from './RenderProgressBar';
 import SceneEditor from './SceneEditor';
+import VideoStylePanel from './VideoStylePanel';
 import { fetchGitHubRepoFacts } from '@/lib/github';
 import { exportReelToMp4 } from '@/lib/mp4-exporter';
 import {
@@ -41,6 +42,7 @@ import type {
   RepoFacts,
   SceneAudioClip,
   StudioSettings,
+  VideoStyleId,
 } from '@/lib/types';
 
 const SETTINGS_STORAGE_KEY = 'repo_reel_studio_settings_v1';
@@ -50,6 +52,7 @@ const DEFAULT_SETTINGS: StudioSettings = {
   githubToken: '',
   voiceName: 'Kore',
   ttsSpeed: 1.25,
+  videoStyle: 'twindesk',
 };
 
 let cachedRawSettings: string | null = null;
@@ -85,6 +88,13 @@ function readStoredSettings(): StudioSettings {
         parsed.ttsSpeed <= 1.75
           ? parsed.ttsSpeed
           : 1.25,
+      videoStyle:
+        parsed.videoStyle === 'twindesk' ||
+        parsed.videoStyle === 'cyberpunk' ||
+        parsed.videoStyle === 'minimalist' ||
+        parsed.videoStyle === 'handdrawn'
+          ? parsed.videoStyle
+          : 'twindesk',
     };
     return cachedParsedSettings;
   } catch {
@@ -271,7 +281,8 @@ export default function StudioWorkspace() {
           facts,
           settings.geminiApiKey,
           defaultHandle,
-          settings.ttsSpeed
+          settings.ttsSpeed,
+          settings.videoStyle
         );
         setScript(aiScript);
         setScriptNotice('Script generated with Gemini 2.5 Flash.');
@@ -279,7 +290,8 @@ export default function StudioWorkspace() {
         const templateScript = buildTemplateScript(
           facts,
           defaultHandle,
-          settings.ttsSpeed
+          settings.ttsSpeed,
+          settings.videoStyle
         );
         setScript(templateScript);
         setScriptNotice(
@@ -287,7 +299,12 @@ export default function StudioWorkspace() {
         );
       }
     } catch (err) {
-      const fallback = buildTemplateScript(facts, defaultHandle, settings.ttsSpeed);
+      const fallback = buildTemplateScript(
+        facts,
+        defaultHandle,
+        settings.ttsSpeed,
+        settings.videoStyle
+      );
       setScript(fallback);
       setScriptNotice(
         `Gemini script generation failed (${
@@ -540,6 +557,15 @@ export default function StudioWorkspace() {
     }
   };
 
+  const handleSelectVideoStyle = useCallback(
+    (styleId: VideoStyleId) => {
+      writeStoredSettings((s) => ({ ...s, videoStyle: styleId }));
+      setScript((prev) => (prev ? { ...prev, videoStyle: styleId } : prev));
+      clearExportOutput();
+    },
+    [clearExportOutput]
+  );
+
   const handleUpdateScriptMeta = (
     patch: Partial<Pick<ReelScript, 'commentWord' | 'creatorHandle'>>
   ) => {
@@ -789,6 +815,14 @@ export default function StudioWorkspace() {
                   <span>{repoError}</span>
                 </div>
               )}
+            </section>
+
+            {/* Visual Style Selection Panel */}
+            <section className="rounded-2xl border border-white/10 bg-[#11131C] p-6">
+              <VideoStylePanel
+                selectedStyle={script?.videoStyle ?? settings.videoStyle}
+                onSelectStyle={handleSelectVideoStyle}
+              />
             </section>
 
             {/* Step 2: Repo Facts Card */}
@@ -1105,6 +1139,7 @@ export default function StudioWorkspace() {
               hasGeminiKey={hasGeminiKey}
               voiceName={settings.voiceName}
               ttsSpeed={settings.ttsSpeed}
+              videoStyle={settings.videoStyle}
             />
           </aside>
         </div>

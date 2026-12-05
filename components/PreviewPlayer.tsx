@@ -16,14 +16,21 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { REEL_HEIGHT, REEL_WIDTH, renderReelFrame } from '@/lib/canvas-renderer';
+import {
+  REEL_HEIGHT,
+  REEL_WIDTH,
+  renderIdlePreviewFrame,
+  renderReelFrame,
+} from '@/lib/canvas-renderer';
 import { buildWordCuesForScene } from '@/lib/script-generator';
 import { speakTextWithBrowserVoice, stopBrowserVoice } from '@/lib/tts';
+import { formatCanvasFont, getVideoStyleTheme } from '@/lib/video-styles';
 import type {
   GeminiVoiceName,
   ReelScript,
   RepoFacts,
   SceneAudioClip,
+  VideoStyleId,
 } from '@/lib/types';
 
 export interface PreviewPlayerHandle {
@@ -38,6 +45,7 @@ interface PreviewPlayerProps {
   hasGeminiKey: boolean;
   voiceName: GeminiVoiceName;
   ttsSpeed: number;
+  videoStyle: VideoStyleId;
 }
 
 interface TimelineSegment {
@@ -57,7 +65,15 @@ function formatTime(seconds: number): string {
 
 const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
   function PreviewPlayer(
-    { script, facts, audioClips, hasGeminiKey, voiceName, ttsSpeed },
+    {
+      script,
+      facts,
+      audioClips,
+      hasGeminiKey,
+      voiceName,
+      ttsSpeed,
+      videoStyle,
+    },
     ref
   ) {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -130,33 +146,7 @@ const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
         if (!ctx) return;
 
         if (!script || !facts || !segments.length) {
-          ctx.fillStyle = '#080B16';
-          ctx.fillRect(0, 0, REEL_WIDTH, REEL_HEIGHT);
-          ctx.strokeStyle = 'rgba(255,255,255,0.03)';
-          ctx.lineWidth = 1;
-          for (let x = 0; x <= REEL_WIDTH; x += 54) {
-            ctx.beginPath();
-            ctx.moveTo(x, 0);
-            ctx.lineTo(x, REEL_HEIGHT);
-            ctx.stroke();
-          }
-          for (let y = 0; y <= REEL_HEIGHT; y += 54) {
-            ctx.beginPath();
-            ctx.moveTo(0, y);
-            ctx.lineTo(REEL_WIDTH, y);
-            ctx.stroke();
-          }
-          ctx.font = '700 44px "Plus Jakarta Sans", system-ui, sans-serif';
-          ctx.fillStyle = 'rgba(248,250,252,0.55)';
-          ctx.textAlign = 'center';
-          ctx.fillText('1080 × 1920 Preview', REEL_WIDTH / 2, REEL_HEIGHT / 2 - 24);
-          ctx.font = '500 28px "DM Sans", system-ui, sans-serif';
-          ctx.fillStyle = 'rgba(148,163,184,0.6)';
-          ctx.fillText(
-            'Fetch a GitHub repo to build your reel',
-            REEL_WIDTH / 2,
-            REEL_HEIGHT / 2 + 36
-          );
+          renderIdlePreviewFrame(ctx, videoStyle);
           return;
         }
 
@@ -176,13 +166,32 @@ const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
           sceneDuration: seg.duration,
         });
       },
-      [script, facts, segments, totalDuration, wordCuesByScene]
+      [script, facts, segments, totalDuration, wordCuesByScene, videoStyle]
     );
 
-    // Draw current canvas frame whenever inputs update
+    const activeStyleId = script?.videoStyle ?? videoStyle;
+
+    // Draw current canvas frame whenever inputs update and ensure theme webfont is loaded
     useEffect(() => {
       drawAtTime(playheadRef.current);
-    }, [drawAtTime]);
+
+      let cancelled = false;
+      if (typeof document !== 'undefined' && 'fonts' in document) {
+        const theme = getVideoStyleTheme(activeStyleId);
+        void document.fonts
+          .load(formatCanvasFont(theme, 58))
+          .then(() => {
+            if (!cancelled) {
+              drawAtTime(playheadRef.current);
+            }
+          })
+          .catch(() => {});
+      }
+
+      return () => {
+        cancelled = true;
+      };
+    }, [drawAtTime, activeStyleId]);
 
     const startSceneAudio = useCallback(
       (sceneId: string, offsetInScene: number) => {

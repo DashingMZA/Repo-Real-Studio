@@ -67,6 +67,8 @@ export interface ReelScene {
   secondaryPillLabel?: string;
 }
 
+export type VideoStyleId = 'twindesk' | 'cyberpunk' | 'minimalist' | 'handdrawn';
+
 export interface ReelScript {
   repoFullName: string;
   appName: string;
@@ -74,6 +76,7 @@ export interface ReelScript {
   commentWord: string;
   creatorHandle: string;
   source: 'gemini' | 'template';
+  videoStyle: VideoStyleId;
   scenes: ReelScene[];
 }
 
@@ -91,6 +94,7 @@ export interface StudioSettings {
   githubToken: string;
   voiceName: GeminiVoiceName;
   ttsSpeed: number;
+  videoStyle: VideoStyleId;
 }
 
 export type GeminiVoiceName = 'Kore' | 'Puck' | 'Fenrir' | 'Charon';

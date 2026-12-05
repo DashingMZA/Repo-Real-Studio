@@ -11,6 +11,7 @@ import {
 import { REEL_HEIGHT, REEL_WIDTH, renderReelFrame } from './canvas-renderer';
 import { buildWordCuesForScene } from './script-generator';
 import { createSilentAudioBuffer } from './tts';
+import { formatCanvasFont, getVideoStyleTheme } from './video-styles';
 import type {
   ReelScript,
   RenderProgress,
@@ -70,9 +71,13 @@ export async function exportReelToMp4({
     );
   }
 
-  // Ensure fonts are loaded so Canvas text matches preview
+  // Ensure fonts (including selected video style font) are loaded so Canvas text matches preview
   if (typeof document !== 'undefined' && 'fonts' in document) {
-    await document.fonts.ready;
+    const theme = getVideoStyleTheme(script.videoStyle);
+    await Promise.allSettled([
+      document.fonts.ready,
+      document.fonts.load(formatCanvasFont(theme, 58)),
+    ]);
   }
 
   const canvas = document.createElement('canvas');
