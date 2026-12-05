@@ -104,12 +104,29 @@ export interface WordCue {
   emoji?: string;
 }
 
+export type SceneRenderStage = 'pending' | 'audio' | 'rendering' | 'done' | 'error';
+
+export interface SceneRenderStatus {
+  sceneId: string;
+  title: string;
+  stage: SceneRenderStage;
+  progressPercent: number;
+  frameCount: number;
+  renderedFrames: number;
+  durationSeconds: number;
+}
+
 export interface RenderProgress {
   phase: 'preparing-audio' | 'rendering-frames' | 'encoding' | 'done' | 'error';
   currentSceneIndex: number;
   totalScenes: number;
   currentSceneTitle: string;
   percent: number;
+  renderedFrames: number;
+  totalFrames: number;
+  elapsedSeconds: number;
+  etaSeconds: number | null;
+  scenes: SceneRenderStatus[];
   warnings: string[];
   errorMessage?: string;
 }

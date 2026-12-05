@@ -11,7 +11,6 @@ import React, {
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Download,
@@ -25,6 +24,7 @@ import {
   Wand2,
 } from 'lucide-react';
 import PreviewPlayer, { type PreviewPlayerHandle } from './PreviewPlayer';
+import RenderProgressBar from './RenderProgressBar';
 import SceneEditor from './SceneEditor';
 import { fetchGitHubRepoFacts } from '@/lib/github';
 import { exportReelToMp4 } from '@/lib/mp4-exporter';
@@ -302,7 +302,11 @@ export default function StudioWorkspace() {
   const synthesizeAllGeminiAudio = useCallback(
     async (
       currentScript: ReelScript,
-      forceRegenerate = false
+      forceRegenerate = false,
+      options?: {
+        abortSignal?: AbortSignal;
+        onSceneStart?: (sceneIndex: number, scene: ReelScene) => void;
+      }
     ): Promise<{ clips: Record<string, SceneAudioClip>; warnings: string[] }> => {
       if (!settings.geminiApiKey.trim()) {
         return { clips: audioClips, warnings: [] };
@@ -319,6 +323,10 @@ export default function StudioWorkspace() {
 
       try {
         for (let i = 0; i < currentScript.scenes.length; i++) {
+          if (options?.abortSignal?.aborted) {
+            throw new Error('Render cancelled.');
+          }
+
           const scene = currentScript.scenes[i];
           const cacheKey = `${scene.text}__${settings.voiceName}__${settings.ttsSpeed}`;
           const existing = nextClips[scene.id];
@@ -332,6 +340,7 @@ export default function StudioWorkspace() {
             continue;
           }
 
+          options?.onSceneStart?.(i, scene);
           setAudioProgressText(
             `Synthesizing voiceover: Scene ${i + 1} of ${currentScript.scenes.length} (${scene.title})`
           );
@@ -393,6 +402,30 @@ export default function StudioWorkspace() {
     setIsRendering(true);
     const abortCtrl = new AbortController();
     renderAbortRef.current = abortCtrl;
+    const exportStartMs = performance.now();
+
+    const buildInitialSceneStatuses = () =>
+      script.scenes.map((scene) => {
+        const dur = Math.max(
+          1.5,
+          audioClips[scene.id]?.duration || scene.estimatedDuration
+        );
+        return {
+          sceneId: scene.id,
+          title: scene.title,
+          stage: 'pending' as const,
+          progressPercent: 0,
+          frameCount: Math.max(1, Math.round(dur * 30)),
+          renderedFrames: 0,
+          durationSeconds: dur,
+        };
+      });
+
+    const initialStatuses = buildInitialSceneStatuses();
+    const initialTotalFrames = initialStatuses.reduce(
+      (sum, s) => sum + s.frameCount,
+      0
+    );
 
     try {
       let activeClips = audioClips;
@@ -401,13 +434,60 @@ export default function StudioWorkspace() {
       if (settings.geminiApiKey.trim()) {
         setRenderProgress({
           phase: 'preparing-audio',
-          currentSceneIndex: 0,
+          currentSceneIndex: 1,
           totalScenes: script.scenes.length,
-          currentSceneTitle: 'Generating Gemini TTS voiceover clips...',
-          percent: 2,
+          currentSceneTitle: script.scenes[0]?.title ?? 'Preparing audio...',
+          percent: 1,
+          renderedFrames: 0,
+          totalFrames: initialTotalFrames,
+          elapsedSeconds: 0,
+          etaSeconds: null,
+          scenes: initialStatuses,
           warnings: [],
         });
-        const synth = await synthesizeAllGeminiAudio(script, false);
+
+        const synth = await synthesizeAllGeminiAudio(script, false, {
+          abortSignal: abortCtrl.signal,
+          onSceneStart: (sceneIndex, scene) => {
+            const elapsedSeconds = (performance.now() - exportStartMs) / 1000;
+            const scenesWithAudio = script.scenes.map((s, idx) => {
+              const dur = Math.max(
+                1.5,
+                audioClips[s.id]?.duration || s.estimatedDuration
+              );
+              return {
+                sceneId: s.id,
+                title: s.title,
+                stage:
+                  idx < sceneIndex
+                    ? ('pending' as const)
+                    : idx === sceneIndex
+                    ? ('audio' as const)
+                    : ('pending' as const),
+                progressPercent: idx === sceneIndex ? 50 : 0,
+                frameCount: Math.max(1, Math.round(dur * 30)),
+                renderedFrames: 0,
+                durationSeconds: dur,
+              };
+            });
+            setRenderProgress({
+              phase: 'preparing-audio',
+              currentSceneIndex: sceneIndex + 1,
+              totalScenes: script.scenes.length,
+              currentSceneTitle: scene.title,
+              percent: Math.max(
+                1,
+                Math.round(((sceneIndex + 0.5) / script.scenes.length) * 10)
+              ),
+              renderedFrames: 0,
+              totalFrames: initialTotalFrames,
+              elapsedSeconds,
+              etaSeconds: null,
+              scenes: scenesWithAudio,
+              warnings: [],
+            });
+          },
+        });
         activeClips = synth.clips;
         preWarnings.push(...synth.warnings);
       } else {
@@ -421,6 +501,7 @@ export default function StudioWorkspace() {
         facts,
         audioClips: activeClips,
         abortSignal: abortCtrl.signal,
+        startTimeMs: exportStartMs,
         onProgress: (prog) => {
           setRenderProgress({
             ...prog,
@@ -438,15 +519,25 @@ export default function StudioWorkspace() {
         sizeMb,
       });
     } catch (err) {
-      setRenderProgress({
+      const elapsedSeconds = (performance.now() - exportStartMs) / 1000;
+      setRenderProgress((prev) => ({
         phase: 'error',
-        currentSceneIndex: 0,
+        currentSceneIndex: prev?.currentSceneIndex ?? 0,
         totalScenes: script.scenes.length,
         currentSceneTitle: 'Render failed',
-        percent: 0,
-        warnings: [],
+        percent: prev?.percent ?? 0,
+        renderedFrames: prev?.renderedFrames ?? 0,
+        totalFrames: prev?.totalFrames ?? initialTotalFrames,
+        elapsedSeconds,
+        etaSeconds: null,
+        scenes: (prev?.scenes ?? initialStatuses).map((s) =>
+          s.stage === 'rendering' || s.stage === 'audio'
+            ? { ...s, stage: 'error' as const }
+            : s
+        ),
+        warnings: prev?.warnings ?? [],
         errorMessage: err instanceof Error ? err.message : 'MP4 rendering failed.',
-      });
+      }));
     } finally {
       setIsRendering(false);
       renderAbortRef.current = null;
@@ -964,48 +1055,12 @@ export default function StudioWorkspace() {
                   </div>
 
                   {renderProgress && (
-                    <div className="flex flex-col gap-2 rounded-xl border border-white/10 bg-[#0D0F17] p-4">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-medium text-slate-200">
-                          {renderProgress.phase === 'done' ? (
-                            <span className="inline-flex items-center gap-1.5 text-emerald-300">
-                              <CheckCircle2 className="h-4 w-4" />
-                              Ready: {mp4Result?.filename}
-                            </span>
-                          ) : renderProgress.phase === 'error' ? (
-                            <span className="text-rose-300">
-                              {renderProgress.errorMessage}
-                            </span>
-                          ) : (
-                            `Scene ${renderProgress.currentSceneIndex} of ${renderProgress.totalScenes} · ${renderProgress.currentSceneTitle}`
-                          )}
-                        </span>
-                        <span className="font-mono tabular-nums text-amber-300">
-                          {renderProgress.percent}%
-                        </span>
-                      </div>
-
-                      <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
-                        <div
-                          className={`h-full transition-all duration-150 ${
-                            renderProgress.phase === 'error'
-                              ? 'bg-rose-500'
-                              : renderProgress.phase === 'done'
-                              ? 'bg-emerald-400'
-                              : 'bg-amber-400'
-                          }`}
-                          style={{ width: `${renderProgress.percent}%` }}
-                        />
-                      </div>
-
-                      {renderProgress.warnings.length > 0 && (
-                        <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-amber-300/90">
-                          {renderProgress.warnings.map((w, i) => (
-                            <li key={i}>{w}</li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
+                    <RenderProgressBar
+                      progress={renderProgress}
+                      filename={mp4Result?.filename}
+                      isRendering={isRendering}
+                      onCancel={() => renderAbortRef.current?.abort()}
+                    />
                   )}
                 </div>
               </motion.section>

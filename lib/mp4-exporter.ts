@@ -16,6 +16,7 @@ import type {
   RenderProgress,
   RepoFacts,
   SceneAudioClip,
+  SceneRenderStatus,
 } from './types';
 
 export interface ExportMp4Options {
@@ -24,6 +25,7 @@ export interface ExportMp4Options {
   audioClips: Record<string, SceneAudioClip>;
   onProgress: (progress: RenderProgress) => void;
   abortSignal?: AbortSignal;
+  startTimeMs?: number;
 }
 
 /**
@@ -36,10 +38,12 @@ export async function exportReelToMp4({
   audioClips,
   onProgress,
   abortSignal,
+  startTimeMs,
 }: ExportMp4Options): Promise<{ blob: Blob; filename: string; warnings: string[] }> {
   const fps = 30;
   const frameDuration = 1 / fps;
   const warnings: string[] = [];
+  const exportStartedAt = startTimeMs ?? performance.now();
 
   if (typeof VideoEncoder === 'undefined' || typeof AudioEncoder === 'undefined') {
     throw new Error(
@@ -79,7 +83,9 @@ export async function exportReelToMp4({
     throw new Error('Could not initialize 2D canvas context for MP4 rendering.');
   }
 
-  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const offlineAudioCtx = new AudioCtx();
 
   try {
@@ -100,18 +106,27 @@ export async function exportReelToMp4({
         }
       }
 
+      const frameCount = Math.max(1, Math.round(duration * fps));
       return {
         scene,
         duration,
+        frameCount,
         buffer,
         wordCues: buildWordCuesForScene(scene, duration),
       };
     });
 
-    const totalFrames = preparedScenes.reduce(
-      (sum, item) => sum + Math.max(1, Math.round(item.duration * fps)),
-      0
-    );
+    const totalFrames = preparedScenes.reduce((sum, item) => sum + item.frameCount, 0);
+
+    const sceneStatuses: SceneRenderStatus[] = preparedScenes.map((item) => ({
+      sceneId: item.scene.id,
+      title: item.scene.title,
+      stage: 'pending',
+      progressPercent: 0,
+      frameCount: item.frameCount,
+      renderedFrames: 0,
+      durationSeconds: item.frameCount * frameDuration,
+    }));
 
     const output = new Output({
       format: new Mp4OutputFormat({ fastStart: 'in-memory' }),
@@ -141,6 +156,42 @@ export async function exportReelToMp4({
 
     let globalFrame = 0;
     let sceneStartTimestamp = 0;
+    const renderPhaseStartedAt = performance.now();
+
+    const emitProgress = (
+      phase: RenderProgress['phase'],
+      sceneIndex1Based: number,
+      sceneTitle: string,
+      percent: number
+    ) => {
+      const now = performance.now();
+      const elapsedSeconds = (now - exportStartedAt) / 1000;
+      const renderElapsed = (now - renderPhaseStartedAt) / 1000;
+      let etaSeconds: number | null = null;
+      if (phase === 'rendering-frames' && globalFrame >= 12 && renderElapsed > 0.25) {
+        const framesPerSec = globalFrame / renderElapsed;
+        const remainingFrames = Math.max(0, totalFrames - globalFrame);
+        etaSeconds = remainingFrames / framesPerSec + 0.5;
+      } else if (phase === 'encoding') {
+        etaSeconds = 0.5;
+      } else if (phase === 'done') {
+        etaSeconds = 0;
+      }
+
+      onProgress({
+        phase,
+        currentSceneIndex: sceneIndex1Based,
+        totalScenes: preparedScenes.length,
+        currentSceneTitle: sceneTitle,
+        percent,
+        renderedFrames: globalFrame,
+        totalFrames,
+        elapsedSeconds,
+        etaSeconds,
+        scenes: sceneStatuses.map((s) => ({ ...s })),
+        warnings: [...warnings],
+      });
+    };
 
     for (let sIdx = 0; sIdx < preparedScenes.length; sIdx++) {
       if (abortSignal?.aborted) {
@@ -148,9 +199,12 @@ export async function exportReelToMp4({
       }
 
       const item = preparedScenes[sIdx];
-      const sceneFrameCount = Math.max(1, Math.round(item.duration * fps));
-      // Align audio buffer exact duration to frame grid for zero A/V drift
+      const sceneFrameCount = item.frameCount;
       const quantizedDuration = sceneFrameCount * frameDuration;
+
+      sceneStatuses[sIdx].stage = 'rendering';
+      sceneStatuses[sIdx].progressPercent = 0;
+      sceneStatuses[sIdx].renderedFrames = 0;
 
       // Feed scene AudioBuffer (padded or trimmed cleanly to quantizedDuration if needed)
       const targetSampleCount = Math.max(
@@ -192,32 +246,34 @@ export async function exportReelToMp4({
         await videoSource.add(timestamp, frameDuration);
         globalFrame++;
 
-        if (f % 5 === 0 || f === sceneFrameCount - 1) {
+        const sceneRendered = f + 1;
+        sceneStatuses[sIdx].renderedFrames = sceneRendered;
+        sceneStatuses[sIdx].progressPercent = Math.round(
+          (sceneRendered / sceneFrameCount) * 100
+        );
+
+        if (f % 4 === 0 || f === sceneFrameCount - 1) {
+          if (f === sceneFrameCount - 1) {
+            sceneStatuses[sIdx].stage = 'done';
+            sceneStatuses[sIdx].progressPercent = 100;
+          }
           const percent = Math.min(95, Math.round((globalFrame / totalFrames) * 95));
-          onProgress({
-            phase: 'rendering-frames',
-            currentSceneIndex: sIdx + 1,
-            totalScenes: preparedScenes.length,
-            currentSceneTitle: item.scene.title,
-            percent,
-            warnings: [...warnings],
-          });
-          // Let browser paint progress UI cleanly
+          emitProgress('rendering-frames', sIdx + 1, item.scene.title, percent);
           await new Promise((r) => setTimeout(r, 0));
         }
       }
 
+      sceneStatuses[sIdx].stage = 'done';
+      sceneStatuses[sIdx].progressPercent = 100;
       sceneStartTimestamp += quantizedDuration;
     }
 
-    onProgress({
-      phase: 'encoding',
-      currentSceneIndex: preparedScenes.length,
-      totalScenes: preparedScenes.length,
-      currentSceneTitle: 'Finalizing MP4 container...',
-      percent: 97,
-      warnings: [...warnings],
-    });
+    emitProgress(
+      'encoding',
+      preparedScenes.length,
+      'Finalizing MP4 container...',
+      97
+    );
 
     videoSource.close();
     audioSource.close();
@@ -232,14 +288,7 @@ export async function exportReelToMp4({
     const safeName = facts.repo.replace(/[^a-zA-Z0-9_-]+/g, '-');
     const filename = `${safeName}-Reel-1080x1920.mp4`;
 
-    onProgress({
-      phase: 'done',
-      currentSceneIndex: preparedScenes.length,
-      totalScenes: preparedScenes.length,
-      currentSceneTitle: 'Export complete',
-      percent: 100,
-      warnings: [...warnings],
-    });
+    emitProgress('done', preparedScenes.length, 'Export complete', 100);
 
     return { blob, filename, warnings };
   } finally {
