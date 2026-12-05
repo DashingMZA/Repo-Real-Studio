@@ -8,12 +8,14 @@ import {
   canEncodeAudio,
   canEncodeVideo,
 } from 'mediabunny';
-import { REEL_HEIGHT, REEL_WIDTH, renderReelFrame } from './canvas-renderer';
+import { renderReelFrame } from './canvas-renderer';
+import { getExportResolutionPreset } from './export-presets';
 import { synthesizeTrackLoopBuffer } from './music-tracks';
 import { buildWordCuesForScene } from './script-generator';
 import { createSilentAudioBuffer } from './tts';
 import { formatCanvasFont, getVideoStyleTheme } from './video-styles';
 import type {
+  ExportResolutionId,
   ReelScript,
   RenderProgress,
   RepoFacts,
@@ -25,27 +27,39 @@ export interface ExportMp4Options {
   script: ReelScript;
   facts: RepoFacts;
   audioClips: Record<string, SceneAudioClip>;
+  resolution?: ExportResolutionId;
   onProgress: (progress: RenderProgress) => void;
   abortSignal?: AbortSignal;
   startTimeMs?: number;
 }
 
+export interface ExportMp4Result {
+  blob: Blob;
+  filename: string;
+  width: number;
+  height: number;
+  durationSeconds: number;
+  warnings: string[];
+}
+
 /**
- * Renders all scenes frame-by-frame at 1080x1920 @ 30fps and muxes sequential
- * scene AudioBuffers into a downloadable MP4 (H.264 + AAC) entirely in the browser.
+ * Renders all scenes frame-by-frame at the chosen resolution (720p/1080p/4K) @ 30fps and muxes sequential
+ * scene AudioBuffers (plus optional background beat) into a downloadable MP4 (H.264 + AAC) entirely in the browser.
  */
 export async function exportReelToMp4({
   script,
   facts,
   audioClips,
+  resolution = '1080p',
   onProgress,
   abortSignal,
   startTimeMs,
-}: ExportMp4Options): Promise<{ blob: Blob; filename: string; warnings: string[] }> {
+}: ExportMp4Options): Promise<ExportMp4Result> {
   const fps = 30;
   const frameDuration = 1 / fps;
   const warnings: string[] = [];
   const exportStartedAt = startTimeMs ?? performance.now();
+  const preset = getExportResolutionPreset(resolution);
 
   if (typeof VideoEncoder === 'undefined' || typeof AudioEncoder === 'undefined') {
     throw new Error(
@@ -54,11 +68,13 @@ export async function exportReelToMp4({
   }
 
   const avcSupported = await canEncodeVideo('avc', {
-    width: REEL_WIDTH,
-    height: REEL_HEIGHT,
+    width: preset.width,
+    height: preset.height,
   });
   if (!avcSupported) {
-    throw new Error('H.264 (AVC) encoding at 1080x1920 is not supported by this browser.');
+    throw new Error(
+      `H.264 (AVC) encoding at ${preset.dimensionsLabel} (${preset.label}) is not supported by this browser's encoder. Choose 1080p or 720p instead.`
+    );
   }
 
   const aacSupported = await canEncodeAudio('aac', {
@@ -82,8 +98,8 @@ export async function exportReelToMp4({
   }
 
   const canvas = document.createElement('canvas');
-  canvas.width = REEL_WIDTH;
-  canvas.height = REEL_HEIGHT;
+  canvas.width = preset.width;
+  canvas.height = preset.height;
   const ctx = canvas.getContext('2d');
   if (!ctx) {
     throw new Error('Could not initialize 2D canvas context for MP4 rendering.');
@@ -342,11 +358,18 @@ export async function exportReelToMp4({
 
     const blob = new Blob([buffer], { type: 'video/mp4' });
     const safeName = facts.repo.replace(/[^a-zA-Z0-9_-]+/g, '-');
-    const filename = `${safeName}-Reel-1080x1920.mp4`;
+    const filename = `${safeName}-Reel-${preset.dimensionsLabel.replace('×', 'x')}.mp4`;
 
     emitProgress('done', preparedScenes.length, 'Export complete', 100);
 
-    return { blob, filename, warnings };
+    return {
+      blob,
+      filename,
+      width: preset.width,
+      height: preset.height,
+      durationSeconds: totalReelDuration,
+      warnings,
+    };
   } finally {
     await offlineAudioCtx.close().catch(() => {});
   }

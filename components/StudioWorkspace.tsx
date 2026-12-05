@@ -13,7 +13,6 @@ import {
   AlertCircle,
   ChevronDown,
   ChevronUp,
-  Download,
   ExternalLink,
   Film,
   KeyRound,
@@ -26,8 +25,10 @@ import {
 import PreviewPlayer, { type PreviewPlayerHandle } from './PreviewPlayer';
 import RenderProgressBar from './RenderProgressBar';
 import SceneEditor from './SceneEditor';
+import ShareExportCard, { type CompletedMp4Info } from './ShareExportCard';
 import VideoStylePanel from './VideoStylePanel';
 import AudioTrackPanel from './AudioTrackPanel';
+import { EXPORT_RESOLUTIONS, getExportResolutionPreset } from '@/lib/export-presets';
 import { fetchGitHubRepoFacts, formatRepoUpdatedDate } from '@/lib/github';
 import { exportReelToMp4 } from '@/lib/mp4-exporter';
 import {
@@ -37,6 +38,7 @@ import {
 import { generateGeminiTtsForScene } from '@/lib/tts';
 import type {
   AudioTrackId,
+  ExportResolutionId,
   GeminiVoiceName,
   ReelScene,
   ReelScript,
@@ -57,6 +59,7 @@ const DEFAULT_SETTINGS: StudioSettings = {
   videoStyle: 'twindesk',
   audioTrack: 'lofi-chill',
   audioTrackVolume: 0.22,
+  exportResolution: '1080p',
 };
 
 let cachedRawSettings: string | null = null;
@@ -114,6 +117,12 @@ function readStoredSettings(): StudioSettings {
         parsed.audioTrackVolume <= 0.45
           ? parsed.audioTrackVolume
           : 0.22,
+      exportResolution:
+        parsed.exportResolution === '720p' ||
+        parsed.exportResolution === '1080p' ||
+        parsed.exportResolution === '4k'
+          ? parsed.exportResolution
+          : '1080p',
     };
     return cachedParsedSettings;
   } catch {
@@ -217,15 +226,75 @@ export default function StudioWorkspace() {
 
   const [isRendering, setIsRendering] = useState(false);
   const [renderProgress, setRenderProgress] = useState<RenderProgress | null>(null);
-  const [mp4Result, setMp4Result] = useState<{
-    url: string;
-    filename: string;
-    sizeMb: string;
-  } | null>(null);
+  const [mp4Result, setMp4Result] = useState<CompletedMp4Info | null>(null);
 
   const previewPlayerRef = useRef<PreviewPlayerHandle | null>(null);
   const renderAbortRef = useRef<AbortController | null>(null);
   const mp4UrlRef = useRef<string | null>(null);
+
+  // Hydrate shared direct-link parameters (?repo=...&style=...&track=...&res=...) on mount
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const repoParam = params.get('repo')?.trim();
+    const styleParam = params.get('style');
+    const trackParam = params.get('track');
+    const resParam = params.get('res');
+
+    if (
+      styleParam === 'twindesk' ||
+      styleParam === 'cyberpunk' ||
+      styleParam === 'minimalist' ||
+      styleParam === 'handdrawn'
+    ) {
+      writeStoredSettings((s) => ({ ...s, videoStyle: styleParam }));
+    }
+
+    if (
+      trackParam === 'none' ||
+      trackParam === 'lofi-chill' ||
+      trackParam === 'lofi-midnight' ||
+      trackParam === 'synthwave-neon' ||
+      trackParam === 'acoustic-breeze' ||
+      trackParam === 'acoustic-uplift'
+    ) {
+      writeStoredSettings((s) => ({ ...s, audioTrack: trackParam }));
+    }
+
+    if (resParam === '720p' || resParam === '1080p' || resParam === '4k') {
+      writeStoredSettings((s) => ({ ...s, exportResolution: resParam }));
+    }
+
+    if (!repoParam) return;
+
+    let cancelled = false;
+    const token = readStoredSettings().githubToken;
+    void (async () => {
+      await Promise.resolve();
+      if (cancelled) return;
+      setRepoInput(repoParam);
+      setIsFetchingRepo(true);
+      setRepoError(null);
+      try {
+        const loaded = await fetchGitHubRepoFacts(repoParam, token);
+        if (cancelled) return;
+        setFacts(loaded);
+      } catch (err) {
+        if (cancelled) return;
+        setRepoError(
+          err instanceof Error ? err.message : 'Failed to load shared repository.'
+        );
+      } finally {
+        if (!cancelled) {
+          setIsFetchingRepo(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Cleanup MP4 object URL on unmount
   useEffect(() => {
@@ -540,6 +609,7 @@ export default function StudioWorkspace() {
         script,
         facts,
         audioClips: activeClips,
+        resolution: settings.exportResolution,
         abortSignal: abortCtrl.signal,
         startTimeMs: exportStartMs,
         onProgress: (prog) => {
@@ -555,8 +625,12 @@ export default function StudioWorkspace() {
       const sizeMb = (result.blob.size / (1024 * 1024)).toFixed(2);
       setMp4Result({
         url,
+        blob: result.blob,
         filename: result.filename,
         sizeMb,
+        width: result.width,
+        height: result.height,
+        durationSeconds: result.durationSeconds,
       });
     } catch (err) {
       const elapsedSeconds = (performance.now() - exportStartMs) / 1000;
@@ -637,6 +711,14 @@ export default function StudioWorkspace() {
     clearExportOutput();
   };
 
+  const handleSelectExportResolution = useCallback(
+    (resolutionId: ExportResolutionId) => {
+      writeStoredSettings((s) => ({ ...s, exportResolution: resolutionId }));
+      clearExportOutput();
+    },
+    [clearExportOutput]
+  );
+
   const estimatedTotalDuration = useMemo(() => {
     if (!script) return 0;
     return script.scenes.reduce((sum, s) => {
@@ -645,6 +727,7 @@ export default function StudioWorkspace() {
     }, 0);
   }, [script, audioClips]);
 
+  const activeResolutionPreset = getExportResolutionPreset(settings.exportResolution);
   const hasGeminiKey = Boolean(settings.geminiApiKey.trim());
 
   return (
@@ -1098,49 +1181,88 @@ export default function StudioWorkspace() {
                   }
                 />
 
-                {/* Step 4: Render & Download MP4 */}
+                {/* Step 4: Render, Resolution & Share MP4 */}
                 <div className="flex flex-col gap-4 border-t border-white/10 pt-5">
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <div>
                       <h3 className="font-display text-sm font-semibold text-white">
-                        3. Render & Export MP4
+                        3. Render &amp; Export MP4
                       </h3>
                       <p className="mt-0.5 font-mono text-xs tabular-nums text-slate-400">
                         Estimated duration: {estimatedTotalDuration.toFixed(1)}s ·{' '}
-                        {script.scenes.length} scenes · 1080×1920 @ 30fps (H.264 + AAC)
+                        {script.scenes.length} scenes · {activeResolutionPreset.dimensionsLabel} @ 30fps (H.264 + AAC)
                       </p>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={() => void handleRenderMp4()}
-                        disabled={isRendering || isGeneratingAudio}
-                        className="inline-flex h-11 items-center gap-2 rounded-xl bg-amber-400 px-5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-300 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
-                      >
-                        {isRendering ? (
-                          <>
-                            <Loader2 className="h-4 w-4 animate-spin" />
-                            Rendering MP4...
-                          </>
-                        ) : (
-                          <>
-                            <Film className="h-4 w-4" />
-                            Render MP4
-                          </>
-                        )}
-                      </button>
-
-                      {mp4Result && (
-                        <a
-                          href={mp4Result.url}
-                          download={mp4Result.filename}
-                          className="inline-flex h-11 items-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-400/15 px-5 text-sm font-semibold text-emerald-300 transition-colors hover:bg-emerald-400/25 whitespace-nowrap shrink-0"
-                        >
-                          <Download className="h-4 w-4" />
-                          Download MP4 ({mp4Result.sizeMb} MB)
-                        </a>
+                    <button
+                      type="button"
+                      onClick={() => void handleRenderMp4()}
+                      disabled={isRendering || isGeneratingAudio}
+                      className="inline-flex h-11 items-center gap-2 rounded-xl bg-amber-400 px-5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-300 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      {isRendering ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          Rendering MP4...
+                        </>
+                      ) : (
+                        <>
+                          <Film className="h-4 w-4" />
+                          Render {activeResolutionPreset.id.toUpperCase()} MP4
+                        </>
                       )}
+                    </button>
+                  </div>
+
+                  {/* Export Resolution Selector */}
+                  <div className="flex flex-col gap-2">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <span className="text-xs font-medium text-slate-300">
+                        Export Resolution
+                      </span>
+                      <span className="text-[11px] text-slate-500">
+                        Choose output size &amp; rendering speed
+                      </span>
+                    </div>
+                    <div
+                      role="radiogroup"
+                      aria-label="Export resolution"
+                      className="grid grid-cols-1 gap-2.5 sm:grid-cols-3"
+                    >
+                      {EXPORT_RESOLUTIONS.map((preset) => {
+                        const isSelected = settings.exportResolution === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={isSelected}
+                            disabled={isRendering}
+                            onClick={() => handleSelectExportResolution(preset.id)}
+                            className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+                              isSelected
+                                ? 'border-amber-400/70 bg-amber-400/10 text-white'
+                                : 'border-white/10 bg-[#0C0E15] text-slate-300 hover:border-white/25 hover:text-white'
+                            }`}
+                          >
+                            <div className="flex w-full items-center justify-between gap-2">
+                              <span className="font-display text-xs font-semibold">
+                                {preset.label}
+                              </span>
+                              <span
+                                className={`font-mono text-[11px] tabular-nums ${
+                                  isSelected ? 'text-amber-300' : 'text-slate-400'
+                                }`}
+                              >
+                                {preset.dimensionsLabel}
+                              </span>
+                            </div>
+                            <span className="text-[11px] text-slate-400">
+                              {preset.hint}
+                            </span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -1150,6 +1272,15 @@ export default function StudioWorkspace() {
                       filename={mp4Result?.filename}
                       isRendering={isRendering}
                       onCancel={() => renderAbortRef.current?.abort()}
+                    />
+                  )}
+
+                  {mp4Result && !isRendering && (
+                    <ShareExportCard
+                      mp4={mp4Result}
+                      facts={facts}
+                      script={script}
+                      resolution={settings.exportResolution}
                     />
                   )}
                 </div>

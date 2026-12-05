@@ -78,6 +78,17 @@ export type AudioTrackId =
   | 'acoustic-breeze'
   | 'acoustic-uplift';
 
+export type ExportResolutionId = '720p' | '1080p' | '4k';
+
+export interface ExportResolutionPreset {
+  id: ExportResolutionId;
+  label: string;
+  dimensionsLabel: string;
+  width: number;
+  height: number;
+  hint: string;
+}
+
 export interface ReelScript {
   repoFullName: string;
   appName: string;
@@ -108,6 +119,7 @@ export interface StudioSettings {
   videoStyle: VideoStyleId;
   audioTrack: AudioTrackId;
   audioTrackVolume: number;
+  exportResolution: ExportResolutionId;
 }
 
 export type GeminiVoiceName = 'Kore' | 'Puck' | 'Fenrir' | 'Charon';

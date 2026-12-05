@@ -1721,9 +1721,13 @@ export function renderIdlePreviewFrame(
   styleId?: VideoStyleId
 ) {
   const theme = getVideoStyleTheme(styleId);
-  drawBackground(ctx, 'navy', 0, theme);
+  const scaleX = ctx.canvas.width / REEL_WIDTH || 1;
+  const scaleY = ctx.canvas.height / REEL_HEIGHT || 1;
 
   ctx.save();
+  ctx.scale(scaleX, scaleY);
+  drawBackground(ctx, 'navy', 0, theme);
+
   ctx.font = formatCanvasFont(theme, 46, 700);
   ctx.fillStyle = 'rgba(248, 250, 252, 0.72)';
   ctx.textAlign = 'center';
@@ -1745,7 +1749,8 @@ export function renderIdlePreviewFrame(
 }
 
 /**
- * Renders a single 1080x1920 frame onto any 2D Canvas context (live preview or offscreen MP4 export).
+ * Renders a single frame onto any 2D Canvas context scaled from the 1080x1920 reference space
+ * (supports 720p, 1080p, and 4K offscreen MP4 export as well as live preview).
  */
 export function renderReelFrame(
   ctx: CanvasRenderingContext2D,
@@ -1754,8 +1759,11 @@ export function renderReelFrame(
   const { script, facts, scene, wordCues, localTime, sceneDuration } = input;
   const theme = getVideoStyleTheme(script.videoStyle);
   const progress = clamp(localTime / Math.max(0.1, sceneDuration), 0, 1);
+  const scaleX = ctx.canvas.width / REEL_WIDTH || 1;
+  const scaleY = ctx.canvas.height / REEL_HEIGHT || 1;
 
   ctx.save();
+  ctx.scale(scaleX, scaleY);
   drawBackground(ctx, scene.backgroundTint, localTime, theme);
 
   if (scene.kind === 'hook') {
