@@ -1,0 +1,6 @@
+{
+  "name": "Repo Reel Studio",
+  "description": "Turn any public GitHub repository into a vertical 1080x1920 illustrated-karaoke promo video directly in your browser.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

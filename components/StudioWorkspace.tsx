@@ -1,0 +1,1063 @@
+'use client';
+
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  ExternalLink,
+  Film,
+  KeyRound,
+  Loader2,
+  Mic,
+  Settings2,
+  Sparkles,
+  Wand2,
+} from 'lucide-react';
+import PreviewPlayer, { type PreviewPlayerHandle } from './PreviewPlayer';
+import SceneEditor from './SceneEditor';
+import { fetchGitHubRepoFacts } from '@/lib/github';
+import { exportReelToMp4 } from '@/lib/mp4-exporter';
+import {
+  buildTemplateScript,
+  generateScriptWithGemini,
+} from '@/lib/script-generator';
+import { generateGeminiTtsForScene } from '@/lib/tts';
+import type {
+  GeminiVoiceName,
+  ReelScene,
+  ReelScript,
+  RenderProgress,
+  RepoFacts,
+  SceneAudioClip,
+  StudioSettings,
+} from '@/lib/types';
+
+const SETTINGS_STORAGE_KEY = 'repo_reel_studio_settings_v1';
+
+const DEFAULT_SETTINGS: StudioSettings = {
+  geminiApiKey: '',
+  githubToken: '',
+  voiceName: 'Kore',
+  ttsSpeed: 1.25,
+};
+
+let cachedRawSettings: string | null = null;
+let cachedParsedSettings: StudioSettings = DEFAULT_SETTINGS;
+const settingsListeners = new Set<() => void>();
+
+function readStoredSettings(): StudioSettings {
+  if (typeof window === 'undefined') return DEFAULT_SETTINGS;
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (raw === cachedRawSettings) {
+      return cachedParsedSettings;
+    }
+    cachedRawSettings = raw;
+    if (!raw) {
+      cachedParsedSettings = DEFAULT_SETTINGS;
+      return cachedParsedSettings;
+    }
+    const parsed = JSON.parse(raw) as Partial<StudioSettings>;
+    cachedParsedSettings = {
+      geminiApiKey: typeof parsed.geminiApiKey === 'string' ? parsed.geminiApiKey : '',
+      githubToken: typeof parsed.githubToken === 'string' ? parsed.githubToken : '',
+      voiceName:
+        parsed.voiceName === 'Kore' ||
+        parsed.voiceName === 'Puck' ||
+        parsed.voiceName === 'Fenrir' ||
+        parsed.voiceName === 'Charon'
+          ? parsed.voiceName
+          : 'Kore',
+      ttsSpeed:
+        typeof parsed.ttsSpeed === 'number' &&
+        parsed.ttsSpeed >= 0.85 &&
+        parsed.ttsSpeed <= 1.75
+          ? parsed.ttsSpeed
+          : 1.25,
+    };
+    return cachedParsedSettings;
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+function writeStoredSettings(updater: (prev: StudioSettings) => StudioSettings) {
+  const next = updater(readStoredSettings());
+  const raw = JSON.stringify(next);
+  cachedRawSettings = raw;
+  cachedParsedSettings = next;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(SETTINGS_STORAGE_KEY, raw);
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  settingsListeners.forEach((fn) => fn());
+}
+
+function subscribeSettings(callback: () => void) {
+  settingsListeners.add(callback);
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === SETTINGS_STORAGE_KEY) callback();
+  };
+  window.addEventListener('storage', onStorage);
+  return () => {
+    settingsListeners.delete(callback);
+    window.removeEventListener('storage', onStorage);
+  };
+}
+
+function getServerSettingsSnapshot(): StudioSettings {
+  return DEFAULT_SETTINGS;
+}
+
+const VOICE_OPTIONS: { value: GeminiVoiceName; label: string }[] = [
+  { value: 'Kore', label: 'Kore (Studio Narrator)' },
+  { value: 'Puck', label: 'Puck (Upbeat Male)' },
+  { value: 'Fenrir', label: 'Fenrir (Warm Deep)' },
+  { value: 'Charon', label: 'Charon (Crisp Informative)' },
+];
+
+const HOW_IT_WORKS_STEPS = [
+  {
+    step: '01',
+    title: 'Paste link',
+    desc: 'Enter any public GitHub URL or owner/repo slug.',
+  },
+  {
+    step: '02',
+    title: 'Facts',
+    desc: 'Real stars, license, platforms, and top README features load.',
+  },
+  {
+    step: '03',
+    title: 'Script',
+    desc: 'Generate with Gemini 2.5 Flash or the built-in template.',
+  },
+  {
+    step: '04',
+    title: 'Preview',
+    desc: 'Watch the 9:16 karaoke reel with voiceover before exporting.',
+  },
+  {
+    step: '05',
+    title: 'Render',
+    desc: 'Encode 1080×1920 H.264 + AAC frames in-browser via Mediabunny.',
+  },
+  {
+    step: '06',
+    title: 'Download',
+    desc: 'Save the finished MP4 directly — no login, keys stay local.',
+  },
+];
+
+export default function StudioWorkspace() {
+  const settings = useSyncExternalStore(
+    subscribeSettings,
+    readStoredSettings,
+    getServerSettingsSnapshot
+  );
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const [repoInput, setRepoInput] = useState('');
+  const [isFetchingRepo, setIsFetchingRepo] = useState(false);
+  const [repoError, setRepoError] = useState<string | null>(null);
+  const [facts, setFacts] = useState<RepoFacts | null>(null);
+
+  const [script, setScript] = useState<ReelScript | null>(null);
+  const [isGeneratingScript, setIsGeneratingScript] = useState(false);
+  const [scriptNotice, setScriptNotice] = useState<string | null>(null);
+
+  const [audioClips, setAudioClips] = useState<Record<string, SceneAudioClip>>({});
+  const [audioTextSnapshot, setAudioTextSnapshot] = useState<Record<string, string>>({});
+  const [isGeneratingAudio, setIsGeneratingAudio] = useState(false);
+  const [audioProgressText, setAudioProgressText] = useState<string | null>(null);
+  const [audioWarnings, setAudioWarnings] = useState<string[]>([]);
+
+  const [isRendering, setIsRendering] = useState(false);
+  const [renderProgress, setRenderProgress] = useState<RenderProgress | null>(null);
+  const [mp4Result, setMp4Result] = useState<{
+    url: string;
+    filename: string;
+    sizeMb: string;
+  } | null>(null);
+
+  const previewPlayerRef = useRef<PreviewPlayerHandle | null>(null);
+  const renderAbortRef = useRef<AbortController | null>(null);
+  const mp4UrlRef = useRef<string | null>(null);
+
+  // Cleanup MP4 object URL on unmount
+  useEffect(() => {
+    return () => {
+      if (mp4UrlRef.current) {
+        URL.revokeObjectURL(mp4UrlRef.current);
+      }
+    };
+  }, []);
+
+  const clearExportOutput = useCallback(() => {
+    if (mp4UrlRef.current) {
+      URL.revokeObjectURL(mp4UrlRef.current);
+      mp4UrlRef.current = null;
+    }
+    setMp4Result(null);
+    setRenderProgress(null);
+  }, []);
+
+  const handleFetchRepo = async (overrideInput?: string) => {
+    const target = (overrideInput ?? repoInput).trim();
+    if (overrideInput !== undefined) {
+      setRepoInput(overrideInput);
+    }
+
+    setRepoError(null);
+    setScriptNotice(null);
+    setAudioWarnings([]);
+    clearExportOutput();
+
+    if (!target) {
+      setRepoError(
+        'Please paste a GitHub repository URL or owner/repo (for example: DashingMZA/quran-studio).'
+      );
+      return;
+    }
+
+    setIsFetchingRepo(true);
+    try {
+      const loadedFacts = await fetchGitHubRepoFacts(target, settings.githubToken);
+      setFacts(loadedFacts);
+      setScript(null);
+      setAudioClips({});
+      setAudioTextSnapshot({});
+      previewPlayerRef.current?.reset();
+    } catch (err) {
+      setFacts(null);
+      setScript(null);
+      setAudioClips({});
+      previewPlayerRef.current?.reset();
+      setRepoError(err instanceof Error ? err.message : 'Failed to load repository.');
+    } finally {
+      setIsFetchingRepo(false);
+    }
+  };
+
+  const handleGenerateScript = async () => {
+    if (!facts) return;
+    setIsGeneratingScript(true);
+    setScriptNotice(null);
+    setAudioClips({});
+    setAudioTextSnapshot({});
+    setAudioWarnings([]);
+    clearExportOutput();
+    previewPlayerRef.current?.reset();
+
+    const defaultHandle = `@${facts.owner.toLowerCase().replace(/[^a-z0-9_]/g, '') || 'devreels'}`;
+
+    try {
+      if (settings.geminiApiKey.trim()) {
+        const aiScript = await generateScriptWithGemini(
+          facts,
+          settings.geminiApiKey,
+          defaultHandle,
+          settings.ttsSpeed
+        );
+        setScript(aiScript);
+        setScriptNotice('Script generated with Gemini 2.5 Flash.');
+      } else {
+        const templateScript = buildTemplateScript(
+          facts,
+          defaultHandle,
+          settings.ttsSpeed
+        );
+        setScript(templateScript);
+        setScriptNotice(
+          'No Gemini API key set — generated script from built-in template and using browser voice (preview quality).'
+        );
+      }
+    } catch (err) {
+      const fallback = buildTemplateScript(facts, defaultHandle, settings.ttsSpeed);
+      setScript(fallback);
+      setScriptNotice(
+        `Gemini script generation failed (${
+          err instanceof Error ? err.message : 'network error'
+        }). Loaded built-in template script instead.`
+      );
+    } finally {
+      setIsGeneratingScript(false);
+    }
+  };
+
+  const synthesizeAllGeminiAudio = useCallback(
+    async (
+      currentScript: ReelScript,
+      forceRegenerate = false
+    ): Promise<{ clips: Record<string, SceneAudioClip>; warnings: string[] }> => {
+      if (!settings.geminiApiKey.trim()) {
+        return { clips: audioClips, warnings: [] };
+      }
+
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const audioCtx = new AudioCtx();
+
+      const nextClips: Record<string, SceneAudioClip> = { ...audioClips };
+      const nextSnapshot: Record<string, string> = { ...audioTextSnapshot };
+      const warnings: string[] = [];
+
+      try {
+        for (let i = 0; i < currentScript.scenes.length; i++) {
+          const scene = currentScript.scenes[i];
+          const cacheKey = `${scene.text}__${settings.voiceName}__${settings.ttsSpeed}`;
+          const existing = nextClips[scene.id];
+
+          if (
+            !forceRegenerate &&
+            existing?.source === 'gemini' &&
+            existing.audioBuffer &&
+            nextSnapshot[scene.id] === cacheKey
+          ) {
+            continue;
+          }
+
+          setAudioProgressText(
+            `Synthesizing voiceover: Scene ${i + 1} of ${currentScript.scenes.length} (${scene.title})`
+          );
+
+          try {
+            const clip = await generateGeminiTtsForScene(
+              scene,
+              settings.geminiApiKey,
+              settings.voiceName,
+              settings.ttsSpeed,
+              audioCtx
+            );
+            nextClips[scene.id] = clip;
+            nextSnapshot[scene.id] = cacheKey;
+          } catch (err) {
+            const reason = err instanceof Error ? err.message : 'TTS request failed';
+            const warnMsg = `Scene "${scene.title}" TTS failed (${reason}); it will render silent.`;
+            warnings.push(warnMsg);
+            nextClips[scene.id] = {
+              sceneId: scene.id,
+              duration: scene.estimatedDuration,
+              source: 'silent',
+              audioBuffer: null,
+              wavBlob: null,
+              warning: reason,
+            };
+          }
+        }
+      } finally {
+        await audioCtx.close().catch(() => {});
+      }
+
+      setAudioClips(nextClips);
+      setAudioTextSnapshot(nextSnapshot);
+      setAudioWarnings(warnings);
+      setAudioProgressText(null);
+      return { clips: nextClips, warnings };
+    },
+    [audioClips, audioTextSnapshot, settings.geminiApiKey, settings.ttsSpeed, settings.voiceName]
+  );
+
+  const handleGenerateVoiceover = async () => {
+    if (!script || !settings.geminiApiKey.trim()) return;
+    setIsGeneratingAudio(true);
+    setAudioWarnings([]);
+    clearExportOutput();
+    try {
+      await synthesizeAllGeminiAudio(script, true);
+    } finally {
+      setIsGeneratingAudio(false);
+      setAudioProgressText(null);
+    }
+  };
+
+  const handleRenderMp4 = async () => {
+    if (!script || !facts || isRendering) return;
+
+    clearExportOutput();
+    setIsRendering(true);
+    const abortCtrl = new AbortController();
+    renderAbortRef.current = abortCtrl;
+
+    try {
+      let activeClips = audioClips;
+      const preWarnings: string[] = [];
+
+      if (settings.geminiApiKey.trim()) {
+        setRenderProgress({
+          phase: 'preparing-audio',
+          currentSceneIndex: 0,
+          totalScenes: script.scenes.length,
+          currentSceneTitle: 'Generating Gemini TTS voiceover clips...',
+          percent: 2,
+          warnings: [],
+        });
+        const synth = await synthesizeAllGeminiAudio(script, false);
+        activeClips = synth.clips;
+        preWarnings.push(...synth.warnings);
+      } else {
+        preWarnings.push(
+          'No Gemini API key set — browser preview voice cannot be recorded directly into MP4, so exported video track includes silent AAC audio. Add a Gemini key in Settings for embedded studio voiceover.'
+        );
+      }
+
+      const result = await exportReelToMp4({
+        script,
+        facts,
+        audioClips: activeClips,
+        abortSignal: abortCtrl.signal,
+        onProgress: (prog) => {
+          setRenderProgress({
+            ...prog,
+            warnings: Array.from(new Set([...preWarnings, ...prog.warnings])),
+          });
+        },
+      });
+
+      const url = URL.createObjectURL(result.blob);
+      mp4UrlRef.current = url;
+      const sizeMb = (result.blob.size / (1024 * 1024)).toFixed(2);
+      setMp4Result({
+        url,
+        filename: result.filename,
+        sizeMb,
+      });
+    } catch (err) {
+      setRenderProgress({
+        phase: 'error',
+        currentSceneIndex: 0,
+        totalScenes: script.scenes.length,
+        currentSceneTitle: 'Render failed',
+        percent: 0,
+        warnings: [],
+        errorMessage: err instanceof Error ? err.message : 'MP4 rendering failed.',
+      });
+    } finally {
+      setIsRendering(false);
+      renderAbortRef.current = null;
+    }
+  };
+
+  const handleUpdateScriptMeta = (
+    patch: Partial<Pick<ReelScript, 'commentWord' | 'creatorHandle'>>
+  ) => {
+    setScript((prev) => (prev ? { ...prev, ...patch } : prev));
+    clearExportOutput();
+  };
+
+  const handleUpdateScene = (sceneId: string, patch: Partial<ReelScene>) => {
+    setScript((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        scenes: prev.scenes.map((s) => (s.id === sceneId ? { ...s, ...patch } : s)),
+      };
+    });
+    if (patch.text !== undefined) {
+      setAudioClips((prev) => {
+        if (!prev[sceneId]) return prev;
+        const copy = { ...prev };
+        delete copy[sceneId];
+        return copy;
+      });
+    }
+    clearExportOutput();
+  };
+
+  const estimatedTotalDuration = useMemo(() => {
+    if (!script) return 0;
+    return script.scenes.reduce((sum, s) => {
+      const clip = audioClips[s.id];
+      return sum + Math.max(1.5, clip?.duration || s.estimatedDuration);
+    }, 0);
+  }, [script, audioClips]);
+
+  const hasGeminiKey = Boolean(settings.geminiApiKey.trim());
+
+  return (
+    <div className="min-h-screen bg-[#090A0F] text-slate-100">
+      {/* Top Bar */}
+      <header className="border-b border-white/10 bg-[#090A0F]/95 backdrop-blur-sm">
+        <div className="mx-auto flex max-w-[1360px] items-center justify-between gap-6 px-6 py-4">
+          <div className="flex min-w-0 items-baseline gap-4">
+            <h1 className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0">
+              Repo Reel Studio
+            </h1>
+            <p className="hidden truncate text-sm text-slate-400 sm:block">
+              Turn any public GitHub repo into a 1080×1920 illustrated-karaoke promo reel in your browser.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setSettingsOpen((prev) => !prev)}
+            className="inline-flex h-10 items-center gap-2 rounded-lg border border-white/10 bg-[#11131C] px-3.5 text-xs font-medium text-slate-200 transition-colors hover:border-amber-400/40 hover:text-white whitespace-nowrap shrink-0"
+          >
+            <Settings2 className="h-4 w-4 text-amber-400" />
+            <span>Settings</span>
+            {hasGeminiKey && (
+              <span className="font-mono text-[11px] text-amber-300">· Key saved</span>
+            )}
+            {settingsOpen ? (
+              <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* Collapsible Settings Drawer */}
+      <AnimatePresence initial={false}>
+        {settingsOpen && (
+          <motion.section
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: 'auto' }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+            className="overflow-hidden border-b border-white/10 bg-[#0E1018]"
+          >
+            <div className="mx-auto grid max-w-[1360px] grid-cols-1 gap-4 px-6 py-5 md:grid-cols-2 lg:grid-cols-4">
+              <div className="flex flex-col gap-1.5">
+                <label
+                  htmlFor="gemini-api-key"
+                  className="flex items-center gap-1.5 text-xs font-medium text-slate-300"
+                >
+                  <KeyRound className="h-3.5 w-3.5 text-amber-400" />
+                  Gemini API Key (localStorage only)
+                </label>
+                <input
+                  id="gemini-api-key"
+                  type="password"
+                  value={settings.geminiApiKey}
+                  onChange={(e) =>
+                    writeStoredSettings((s) => ({ ...s, geminiApiKey: e.target.value }))
+                  }
+                  placeholder="AIza..."
+                  autoComplete="off"
+                  className="h-10 rounded-lg border border-white/10 bg-[#141724] px-3 font-mono text-xs text-white placeholder:text-slate-600 outline-none focus:border-amber-400/60"
+                />
+                <span className="text-[11px] text-slate-500">
+                  Sent only to generativelanguage.googleapis.com.
+                </span>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <label
+                  htmlFor="github-token"
+                  className="text-xs font-medium text-slate-300"
+                >
+                  GitHub Token (optional)
+                </label>
+                <input
+                  id="github-token"
+                  type="password"
+                  value={settings.githubToken}
+                  onChange={(e) =>
+                    writeStoredSettings((s) => ({ ...s, githubToken: e.target.value }))
+                  }
+                  placeholder="ghp_..."
+                  autoComplete="off"
+                  className="h-10 rounded-lg border border-white/10 bg-[#141724] px-3 font-mono text-xs text-white placeholder:text-slate-600 outline-none focus:border-amber-400/60"
+                />
+                <span className="text-[11px] text-slate-500">
+                  Raises GitHub REST API rate limit from 60 to 5,000 req/hr.
+                </span>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <label
+                  htmlFor="voice-choice"
+                  className="text-xs font-medium text-slate-300"
+                >
+                  Gemini TTS Voice
+                </label>
+                <select
+                  id="voice-choice"
+                  value={settings.voiceName}
+                  onChange={(e) =>
+                    writeStoredSettings((s) => ({
+                      ...s,
+                      voiceName: e.target.value as GeminiVoiceName,
+                    }))
+                  }
+                  className="h-10 rounded-lg border border-white/10 bg-[#141724] px-3 text-xs text-white outline-none focus:border-amber-400/60"
+                >
+                  {VOICE_OPTIONS.map((v) => (
+                    <option key={v.value} value={v.value}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-[11px] text-slate-500">
+                  Used with gemini-2.5-flash-preview-tts.
+                </span>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between text-xs font-medium text-slate-300">
+                  <label htmlFor="tts-speed">TTS Speed</label>
+                  <span className="font-mono tabular-nums text-amber-300">
+                    {settings.ttsSpeed.toFixed(2)}x
+                  </span>
+                </div>
+                <input
+                  id="tts-speed"
+                  type="range"
+                  min={0.9}
+                  max={1.6}
+                  step={0.05}
+                  value={settings.ttsSpeed}
+                  onChange={(e) =>
+                    writeStoredSettings((s) => ({
+                      ...s,
+                      ttsSpeed: Number(e.target.value),
+                    }))
+                  }
+                  className="mt-2 h-1.5 w-full cursor-pointer accent-amber-400"
+                />
+                <span className="text-[11px] text-slate-500">
+                  Default 1.25x matches upbeat reel pacing (~165 words / 37s).
+                </span>
+              </div>
+            </div>
+          </motion.section>
+        )}
+      </AnimatePresence>
+
+      {/* Main Two-Column Studio */}
+      <main className="mx-auto max-w-[1360px] px-6 py-8">
+        <div className="grid grid-cols-1 items-start gap-8 lg:grid-cols-[minmax(0,1fr)_380px]">
+          {/* Left / Main Column */}
+          <div className="flex min-w-0 flex-col gap-6">
+            {/* Step 1: Repo Link Input */}
+            <section className="rounded-2xl border border-white/10 bg-[#11131C] p-6">
+              <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                <h2 className="font-display text-base font-semibold text-white">
+                  1. Paste GitHub repository
+                </h2>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleFetchRepo('https://github.com/DashingMZA/quran-studio')
+                  }
+                  className="text-xs font-medium text-amber-400 transition-colors hover:text-amber-300 hover:underline whitespace-nowrap shrink-0"
+                >
+                  Try DashingMZA/quran-studio
+                </button>
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleFetchRepo();
+                }}
+                className="flex flex-col gap-3 sm:flex-row"
+              >
+                <input
+                  type="text"
+                  value={repoInput}
+                  onChange={(e) => setRepoInput(e.target.value)}
+                  placeholder="https://github.com/owner/repo, github.com/owner/repo, or owner/repo"
+                  aria-label="GitHub repository URL"
+                  className="h-12 flex-1 rounded-xl border border-white/10 bg-[#090A0F] px-4 font-mono text-sm text-white placeholder:text-slate-600 outline-none transition-colors focus:border-amber-400/70"
+                />
+                <button
+                  type="submit"
+                  disabled={isFetchingRepo}
+                  className="inline-flex h-12 items-center justify-center gap-2 rounded-xl bg-amber-400 px-6 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-300 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  {isFetchingRepo ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Fetching...
+                    </>
+                  ) : (
+                    'Fetch Repo'
+                  )}
+                </button>
+              </form>
+
+              {repoError && (
+                <div
+                  role="alert"
+                  className="mt-3 flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-200"
+                >
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                  <span>{repoError}</span>
+                </div>
+              )}
+            </section>
+
+            {/* Step 2: Repo Facts Card */}
+            {facts && (
+              <motion.section
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.22 }}
+                className="rounded-2xl border border-white/10 bg-[#11131C] p-6"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/10 pb-4">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-3">
+                      <h2 className="font-display text-xl font-bold text-white">
+                        {facts.displayName}
+                      </h2>
+                      <a
+                        href={facts.htmlUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 font-mono text-xs text-slate-400 transition-colors hover:text-amber-300"
+                      >
+                        {facts.fullName}
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    </div>
+                    <p className="mt-1.5 text-sm leading-relaxed text-slate-300">
+                      {facts.description || 'No description provided in repository.'}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerateScript()}
+                    disabled={isGeneratingScript}
+                    className="inline-flex h-10 items-center gap-2 rounded-lg bg-amber-400 px-4 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-300 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {isGeneratingScript ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        Generating...
+                      </>
+                    ) : (
+                      <>
+                        <Wand2 className="h-4 w-4" />
+                        {script ? 'Regenerate Script' : 'Generate Script'}
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {/* Unboxed tabular metadata */}
+                <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-slate-300">
+                  <span className="font-mono tabular-nums text-amber-300">
+                    ★ {facts.stars.toLocaleString()} stars
+                  </span>
+                  <span aria-hidden="true" className="text-slate-600">
+                    ·
+                  </span>
+                  <span className="font-mono tabular-nums">
+                    {facts.forks.toLocaleString()} forks
+                  </span>
+                  {facts.language && (
+                    <>
+                      <span aria-hidden="true" className="text-slate-600">
+                        ·
+                      </span>
+                      <span>{facts.language}</span>
+                    </>
+                  )}
+                  {facts.license && (
+                    <>
+                      <span aria-hidden="true" className="text-slate-600">
+                        ·
+                      </span>
+                      <span>{facts.license}</span>
+                    </>
+                  )}
+                  <span aria-hidden="true" className="text-slate-600">
+                    ·
+                  </span>
+                  <span className="font-mono text-slate-400">
+                    branch: {facts.defaultBranch}
+                  </span>
+                </div>
+
+                {facts.topics.length > 0 && (
+                  <p className="mt-2 text-xs text-slate-400">
+                    Topics: {facts.topics.slice(0, 8).join(' · ')}
+                  </p>
+                )}
+
+                <p className="mt-1.5 text-xs text-slate-400">
+                  Platforms: {facts.platforms.join(' · ')}
+                  {facts.privacyClaims.hasClaim
+                    ? ` · Privacy claims: ${facts.privacyClaims.claims.join(', ')}`
+                    : ' · No explicit offline/no-account claim found in README (privacy beat omitted)'}
+                </p>
+
+                {/* Top 5 real features extracted from README */}
+                <div className="mt-5 border-t border-white/10 pt-4">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    Top features extracted from README
+                  </h3>
+                  <ol className="mt-2.5 flex flex-col gap-2">
+                    {facts.features.map((feat, idx) => (
+                      <li
+                        key={`${idx}-${feat.slice(0, 16)}`}
+                        className="flex items-baseline gap-2.5 text-sm text-slate-200"
+                      >
+                        <span className="font-mono text-xs tabular-nums text-amber-400">
+                          {idx + 1}.
+                        </span>
+                        <span>{feat}</span>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              </motion.section>
+            )}
+
+            {/* Step 3: Script Editor & Voiceover */}
+            {script && facts && (
+              <motion.section
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.22 }}
+                className="flex flex-col gap-5 rounded-2xl border border-white/10 bg-[#11131C] p-6"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4">
+                  <div>
+                    <div className="flex items-center gap-2.5">
+                      <h2 className="font-display text-base font-semibold text-white">
+                        2. Script & Karaoke Highlights
+                      </h2>
+                      <span className="text-xs text-slate-400">
+                        {script.source === 'gemini'
+                          ? '· Gemini 2.5 Flash'
+                          : '· Built-in template'}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-xs text-slate-400">
+                      {hasGeminiKey
+                        ? `Voiceover engine: Gemini TTS (${settings.voiceName} · ${settings.ttsSpeed.toFixed(
+                            2
+                          )}x)`
+                        : 'Voiceover engine: browser voice (preview quality) — paste a Gemini key in Settings for MP4 studio audio'}
+                    </p>
+                  </div>
+
+                  {hasGeminiKey ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleGenerateVoiceover()}
+                      disabled={isGeneratingAudio || isRendering}
+                      className="inline-flex h-10 items-center gap-2 rounded-lg border border-amber-400/40 bg-amber-400/10 px-4 text-xs font-semibold text-amber-300 transition-colors hover:bg-amber-400/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      {isGeneratingAudio ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          Synthesizing...
+                        </>
+                      ) : (
+                        <>
+                          <Mic className="h-4 w-4" />
+                          Generate Gemini Voiceover
+                        </>
+                      )}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setSettingsOpen(true)}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 text-xs font-medium text-slate-300 transition-colors hover:bg-white/10 hover:text-white whitespace-nowrap shrink-0"
+                    >
+                      <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                      Add Gemini Key
+                    </button>
+                  )}
+                </div>
+
+                {scriptNotice && (
+                  <div className="rounded-xl border border-white/10 bg-[#0D0F17] px-4 py-2.5 text-xs text-slate-300">
+                    {scriptNotice}
+                  </div>
+                )}
+
+                {audioProgressText && (
+                  <div className="flex items-center gap-2 rounded-xl border border-amber-400/30 bg-amber-400/10 px-4 py-2.5 text-xs text-amber-200">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                    <span>{audioProgressText}</span>
+                  </div>
+                )}
+
+                {audioWarnings.length > 0 && (
+                  <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+                    <p className="font-semibold">Audio warnings:</p>
+                    <ul className="mt-1 list-disc pl-4 space-y-0.5">
+                      {audioWarnings.map((w, i) => (
+                        <li key={i}>{w}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                <SceneEditor
+                  script={script}
+                  audioClips={audioClips}
+                  onUpdateScriptMeta={handleUpdateScriptMeta}
+                  onUpdateScene={handleUpdateScene}
+                  onJumpToScene={(sceneId) =>
+                    previewPlayerRef.current?.jumpToScene(sceneId)
+                  }
+                />
+
+                {/* Step 4: Render & Download MP4 */}
+                <div className="flex flex-col gap-4 border-t border-white/10 pt-5">
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <div>
+                      <h3 className="font-display text-sm font-semibold text-white">
+                        3. Render & Export MP4
+                      </h3>
+                      <p className="mt-0.5 font-mono text-xs tabular-nums text-slate-400">
+                        Estimated duration: {estimatedTotalDuration.toFixed(1)}s ·{' '}
+                        {script.scenes.length} scenes · 1080×1920 @ 30fps (H.264 + AAC)
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => void handleRenderMp4()}
+                        disabled={isRendering || isGeneratingAudio}
+                        className="inline-flex h-11 items-center gap-2 rounded-xl bg-amber-400 px-5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-300 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        {isRendering ? (
+                          <>
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                            Rendering MP4...
+                          </>
+                        ) : (
+                          <>
+                            <Film className="h-4 w-4" />
+                            Render MP4
+                          </>
+                        )}
+                      </button>
+
+                      {mp4Result && (
+                        <a
+                          href={mp4Result.url}
+                          download={mp4Result.filename}
+                          className="inline-flex h-11 items-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-400/15 px-5 text-sm font-semibold text-emerald-300 transition-colors hover:bg-emerald-400/25 whitespace-nowrap shrink-0"
+                        >
+                          <Download className="h-4 w-4" />
+                          Download MP4 ({mp4Result.sizeMb} MB)
+                        </a>
+                      )}
+                    </div>
+                  </div>
+
+                  {renderProgress && (
+                    <div className="flex flex-col gap-2 rounded-xl border border-white/10 bg-[#0D0F17] p-4">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-medium text-slate-200">
+                          {renderProgress.phase === 'done' ? (
+                            <span className="inline-flex items-center gap-1.5 text-emerald-300">
+                              <CheckCircle2 className="h-4 w-4" />
+                              Ready: {mp4Result?.filename}
+                            </span>
+                          ) : renderProgress.phase === 'error' ? (
+                            <span className="text-rose-300">
+                              {renderProgress.errorMessage}
+                            </span>
+                          ) : (
+                            `Scene ${renderProgress.currentSceneIndex} of ${renderProgress.totalScenes} · ${renderProgress.currentSceneTitle}`
+                          )}
+                        </span>
+                        <span className="font-mono tabular-nums text-amber-300">
+                          {renderProgress.percent}%
+                        </span>
+                      </div>
+
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                        <div
+                          className={`h-full transition-all duration-150 ${
+                            renderProgress.phase === 'error'
+                              ? 'bg-rose-500'
+                              : renderProgress.phase === 'done'
+                              ? 'bg-emerald-400'
+                              : 'bg-amber-400'
+                          }`}
+                          style={{ width: `${renderProgress.percent}%` }}
+                        />
+                      </div>
+
+                      {renderProgress.warnings.length > 0 && (
+                        <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-amber-300/90">
+                          {renderProgress.warnings.map((w, i) => (
+                            <li key={i}>{w}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </motion.section>
+            )}
+
+            {/* How It Works */}
+            <section className="rounded-2xl border border-white/10 bg-[#11131C]/70 p-6">
+              <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
+                <h2 className="font-display text-sm font-semibold text-white">
+                  How it works
+                </h2>
+                <span className="text-xs text-slate-400">
+                  No login · No backend · API keys stay in browser localStorage
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3">
+                {HOW_IT_WORKS_STEPS.map((item) => (
+                  <div
+                    key={item.step}
+                    className="flex flex-col gap-1 border-t border-white/10 pt-3"
+                  >
+                    <div className="flex items-baseline gap-2">
+                      <span className="font-mono text-xs tabular-nums text-amber-400">
+                        {item.step}.
+                      </span>
+                      <span className="font-display text-sm font-semibold text-white">
+                        {item.title}
+                      </span>
+                    </div>
+                    <p className="text-xs leading-relaxed text-slate-400">
+                      {item.desc}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </section>
+          </div>
+
+          {/* Right Column: Sticky 9:16 Vertical Preview */}
+          <aside className="lg:sticky lg:top-6">
+            <PreviewPlayer
+              ref={previewPlayerRef}
+              script={script}
+              facts={facts}
+              audioClips={audioClips}
+              hasGeminiKey={hasGeminiKey}
+              voiceName={settings.voiceName}
+              ttsSpeed={settings.ttsSpeed}
+            />
+          </aside>
+        </div>
+      </main>
+    </div>
+  );
+}
