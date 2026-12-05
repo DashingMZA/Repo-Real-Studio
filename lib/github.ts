@@ -74,6 +74,17 @@ export function formatRepoDisplayName(repoName: string): string {
     .join(' ');
 }
 
+export function formatRepoUpdatedDate(iso: string | null | undefined): string {
+  if (!iso) return 'Recently';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return 'Recently';
+  return new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(date);
+}
+
 function cleanMarkdownText(input: string): string {
   return input
     // Remove HTML tags
@@ -343,6 +354,13 @@ export async function fetchGitHubRepoFacts(
   const platforms = detectPlatforms(readmeText, topics, language, description);
   const privacyClaims = detectPrivacyClaims(readmeText, description);
 
+  const updatedAt: string | null =
+    typeof repoData.pushed_at === 'string'
+      ? repoData.pushed_at
+      : typeof repoData.updated_at === 'string'
+      ? repoData.updated_at
+      : null;
+
   return {
     owner: repoData.owner?.login ?? slug.owner,
     repo: repoData.name ?? slug.repo,
@@ -354,6 +372,7 @@ export async function fetchGitHubRepoFacts(
     forks: typeof repoData.forks_count === 'number' ? repoData.forks_count : 0,
     language,
     license,
+    updatedAt,
     defaultBranch: repoData.default_branch ?? 'main',
     topics,
     topFiles,

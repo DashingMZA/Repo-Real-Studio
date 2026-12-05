@@ -31,6 +31,7 @@ export interface RepoFacts {
   forks: number;
   language: string | null;
   license: string | null;
+  updatedAt: string | null;
   defaultBranch: string;
   topics: string[];
   topFiles: { name: string; type: 'file' | 'dir' }[];
@@ -69,6 +70,14 @@ export interface ReelScene {
 
 export type VideoStyleId = 'twindesk' | 'cyberpunk' | 'minimalist' | 'handdrawn';
 
+export type AudioTrackId =
+  | 'none'
+  | 'lofi-chill'
+  | 'lofi-midnight'
+  | 'synthwave-neon'
+  | 'acoustic-breeze'
+  | 'acoustic-uplift';
+
 export interface ReelScript {
   repoFullName: string;
   appName: string;
@@ -77,6 +86,8 @@ export interface ReelScript {
   creatorHandle: string;
   source: 'gemini' | 'template';
   videoStyle: VideoStyleId;
+  audioTrack: AudioTrackId;
+  audioTrackVolume: number;
   scenes: ReelScene[];
 }
 
@@ -95,6 +106,8 @@ export interface StudioSettings {
   voiceName: GeminiVoiceName;
   ttsSpeed: number;
   videoStyle: VideoStyleId;
+  audioTrack: AudioTrackId;
+  audioTrackVolume: number;
 }
 
 export type GeminiVoiceName = 'Kore' | 'Puck' | 'Fenrir' | 'Charon';

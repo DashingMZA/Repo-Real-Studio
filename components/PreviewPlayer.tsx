@@ -23,9 +23,11 @@ import {
   renderReelFrame,
 } from '@/lib/canvas-renderer';
 import { buildWordCuesForScene } from '@/lib/script-generator';
+import { getAudioTrackMeta, synthesizeTrackLoopBuffer } from '@/lib/music-tracks';
 import { speakTextWithBrowserVoice, stopBrowserVoice } from '@/lib/tts';
 import { formatCanvasFont, getVideoStyleTheme } from '@/lib/video-styles';
 import type {
+  AudioTrackId,
   GeminiVoiceName,
   ReelScript,
   RepoFacts,
@@ -46,6 +48,8 @@ interface PreviewPlayerProps {
   voiceName: GeminiVoiceName;
   ttsSpeed: number;
   videoStyle: VideoStyleId;
+  audioTrack: AudioTrackId;
+  audioTrackVolume: number;
 }
 
 interface TimelineSegment {
@@ -73,6 +77,8 @@ const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
       voiceName,
       ttsSpeed,
       videoStyle,
+      audioTrack,
+      audioTrackVolume,
     },
     ref
   ) {
@@ -88,6 +94,9 @@ const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
 
     const audioCtxRef = useRef<AudioContext | null>(null);
     const activeSourceRef = useRef<AudioBufferSourceNode | null>(null);
+    const musicSourceRef = useRef<AudioBufferSourceNode | null>(null);
+    const musicGainRef = useRef<GainNode | null>(null);
+    const musicSessionRef = useRef(0);
 
     const segments: TimelineSegment[] = useMemo(() => {
       if (!script) return [];
@@ -124,6 +133,19 @@ const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
       return map;
     }, [script, segments]);
 
+    const stopMusic = useCallback(() => {
+      musicSessionRef.current += 1;
+      if (musicSourceRef.current) {
+        try {
+          musicSourceRef.current.stop();
+          musicSourceRef.current.disconnect();
+        } catch {
+          // ignore if already stopped
+        }
+        musicSourceRef.current = null;
+      }
+    }, []);
+
     const stopAudio = useCallback(() => {
       if (activeSourceRef.current) {
         try {
@@ -134,9 +156,10 @@ const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
         }
         activeSourceRef.current = null;
       }
+      stopMusic();
       stopBrowserVoice();
       lastSpokenSceneIdRef.current = null;
-    }, []);
+    }, [stopMusic]);
 
     const drawAtTime = useCallback(
       (time: number) => {
@@ -192,6 +215,76 @@ const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
         cancelled = true;
       };
     }, [drawAtTime, activeStyleId]);
+
+    const activeAudioTrack = script?.audioTrack ?? audioTrack;
+    const activeTrackVolume = script?.audioTrackVolume ?? audioTrackVolume;
+    const activeTrackVolumeRef = useRef(activeTrackVolume);
+
+    useEffect(() => {
+      activeTrackVolumeRef.current = activeTrackVolume;
+      if (musicGainRef.current && audioCtxRef.current) {
+        musicGainRef.current.gain.setTargetAtTime(
+          activeTrackVolume,
+          audioCtxRef.current.currentTime,
+          0.04
+        );
+      }
+    }, [activeTrackVolume]);
+
+    const startMusicTrack = useCallback(
+      (offsetSeconds: number) => {
+        stopMusic();
+        if (isMuted || activeAudioTrack === 'none') return;
+        const session = musicSessionRef.current;
+
+        if (!audioCtxRef.current) {
+          const AudioCtx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext: typeof AudioContext })
+              .webkitAudioContext;
+          audioCtxRef.current = new AudioCtx();
+        }
+        const ctx = audioCtxRef.current;
+        if (ctx.state === 'suspended') {
+          void ctx.resume();
+        }
+
+        void synthesizeTrackLoopBuffer(activeAudioTrack, ctx.sampleRate)
+          .then((loopBuf) => {
+            if (!loopBuf || musicSessionRef.current !== session) return;
+
+            const gain = ctx.createGain();
+            gain.gain.setValueAtTime(
+              activeTrackVolumeRef.current,
+              ctx.currentTime
+            );
+            gain.connect(ctx.destination);
+            musicGainRef.current = gain;
+
+            const src = ctx.createBufferSource();
+            src.buffer = loopBuf;
+            src.loop = true;
+            src.connect(gain);
+            const safeOffset =
+              loopBuf.duration > 0 ? offsetSeconds % loopBuf.duration : 0;
+            src.start(0, Math.max(0, safeOffset));
+            musicSourceRef.current = src;
+          })
+          .catch(() => {});
+      },
+      [stopMusic, isMuted, activeAudioTrack]
+    );
+
+    useEffect(() => {
+      if (!isPlaying || isMuted || activeAudioTrack === 'none' || !script) {
+        stopMusic();
+        return;
+      }
+      startMusicTrack(playheadRef.current);
+      return () => {
+        stopMusic();
+      };
+    }, [isPlaying, isMuted, activeAudioTrack, script, startMusicTrack, stopMusic]);
 
     const startSceneAudio = useCallback(
       (sceneId: string, offsetInScene: number) => {
@@ -332,10 +425,11 @@ const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
         setCurrentTime(seg.start);
         drawAtTime(seg.start);
         if (isPlaying) {
+          startMusicTrack(seg.start);
           startSceneAudio(seg.sceneId, 0);
         }
       },
-      [stopAudio, drawAtTime, isPlaying, startSceneAudio]
+      [stopAudio, drawAtTime, isPlaying, startMusicTrack, startSceneAudio]
     );
 
     useImperativeHandle(
@@ -373,6 +467,7 @@ const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
       setCurrentTime(0);
       drawAtTime(0);
       if (isPlaying) {
+        startMusicTrack(0);
         startSceneAudio(segments[0].sceneId, 0);
       }
     };
@@ -386,6 +481,7 @@ const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
       if (isPlaying) {
         const seg =
           segments.find((s) => val >= s.start && val < s.end) ?? segments[0];
+        startMusicTrack(val);
         startSceneAudio(seg.sceneId, val - seg.start);
       }
     };
@@ -397,6 +493,8 @@ const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
     const hasAnyGeminiAudio = Boolean(
       script && script.scenes.some((s) => audioClips[s.id]?.source === 'gemini')
     );
+
+    const trackMeta = getAudioTrackMeta(activeAudioTrack);
 
     return (
       <div className="flex flex-col gap-4 rounded-2xl border border-white/10 bg-[#11131C] p-4">
@@ -411,6 +509,7 @@ const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
                 : hasGeminiKey
                 ? `Gemini TTS ready · ${voiceName}`
                 : 'Audio: browser voice (preview quality)'}
+              {trackMeta.id !== 'none' ? ` · ${trackMeta.name}` : ''}
             </p>
           </div>
           <span className="font-mono text-xs tabular-nums text-slate-400">

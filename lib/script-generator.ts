@@ -1,4 +1,5 @@
 import type {
+  AudioTrackId,
   FeatureVisualTemplate,
   HighlightChipColor,
   ReelScene,
@@ -184,7 +185,9 @@ export function buildTemplateScript(
   facts: RepoFacts,
   creatorHandle = '@devreels',
   speedMultiplier = 1.25,
-  videoStyle: VideoStyleId = 'twindesk'
+  videoStyle: VideoStyleId = 'twindesk',
+  audioTrack: AudioTrackId = 'none',
+  audioTrackVolume = 0.22
 ): ReelScript {
   const commentWord = suggestCommentWord(facts);
   const outcome = deriveOutcomePhrase(facts);
@@ -308,6 +311,8 @@ export function buildTemplateScript(
     creatorHandle,
     source: 'template',
     videoStyle,
+    audioTrack,
+    audioTrackVolume,
     scenes,
   };
 }
@@ -331,7 +336,9 @@ export async function generateScriptWithGemini(
   geminiApiKey: string,
   creatorHandle = '@devreels',
   speedMultiplier = 1.25,
-  videoStyle: VideoStyleId = 'twindesk'
+  videoStyle: VideoStyleId = 'twindesk',
+  audioTrack: AudioTrackId = 'none',
+  audioTrackVolume = 0.22
 ): Promise<ReelScript> {
   const suggestedWord = suggestCommentWord(facts);
   const prompt = `You are writing a fast, upbeat 35-55 second vertical promo video script in the TwinDesk "illustrated-karaoke-reel" style for a GitHub repository.
@@ -526,6 +533,8 @@ Valid visualTemplate values: "timeline_editor", "split_transfer", "workspace_pan
     creatorHandle,
     source: 'gemini',
     videoStyle,
+    audioTrack,
+    audioTrackVolume,
     scenes,
   };
 }

@@ -27,7 +27,8 @@ import PreviewPlayer, { type PreviewPlayerHandle } from './PreviewPlayer';
 import RenderProgressBar from './RenderProgressBar';
 import SceneEditor from './SceneEditor';
 import VideoStylePanel from './VideoStylePanel';
-import { fetchGitHubRepoFacts } from '@/lib/github';
+import AudioTrackPanel from './AudioTrackPanel';
+import { fetchGitHubRepoFacts, formatRepoUpdatedDate } from '@/lib/github';
 import { exportReelToMp4 } from '@/lib/mp4-exporter';
 import {
   buildTemplateScript,
@@ -35,6 +36,7 @@ import {
 } from '@/lib/script-generator';
 import { generateGeminiTtsForScene } from '@/lib/tts';
 import type {
+  AudioTrackId,
   GeminiVoiceName,
   ReelScene,
   ReelScript,
@@ -53,6 +55,8 @@ const DEFAULT_SETTINGS: StudioSettings = {
   voiceName: 'Kore',
   ttsSpeed: 1.25,
   videoStyle: 'twindesk',
+  audioTrack: 'lofi-chill',
+  audioTrackVolume: 0.22,
 };
 
 let cachedRawSettings: string | null = null;
@@ -95,6 +99,21 @@ function readStoredSettings(): StudioSettings {
         parsed.videoStyle === 'handdrawn'
           ? parsed.videoStyle
           : 'twindesk',
+      audioTrack:
+        parsed.audioTrack === 'none' ||
+        parsed.audioTrack === 'lofi-chill' ||
+        parsed.audioTrack === 'lofi-midnight' ||
+        parsed.audioTrack === 'synthwave-neon' ||
+        parsed.audioTrack === 'acoustic-breeze' ||
+        parsed.audioTrack === 'acoustic-uplift'
+          ? parsed.audioTrack
+          : 'lofi-chill',
+      audioTrackVolume:
+        typeof parsed.audioTrackVolume === 'number' &&
+        parsed.audioTrackVolume >= 0.05 &&
+        parsed.audioTrackVolume <= 0.45
+          ? parsed.audioTrackVolume
+          : 0.22,
     };
     return cachedParsedSettings;
   } catch {
@@ -282,7 +301,9 @@ export default function StudioWorkspace() {
           settings.geminiApiKey,
           defaultHandle,
           settings.ttsSpeed,
-          settings.videoStyle
+          settings.videoStyle,
+          settings.audioTrack,
+          settings.audioTrackVolume
         );
         setScript(aiScript);
         setScriptNotice('Script generated with Gemini 2.5 Flash.');
@@ -291,7 +312,9 @@ export default function StudioWorkspace() {
           facts,
           defaultHandle,
           settings.ttsSpeed,
-          settings.videoStyle
+          settings.videoStyle,
+          settings.audioTrack,
+          settings.audioTrackVolume
         );
         setScript(templateScript);
         setScriptNotice(
@@ -303,7 +326,9 @@ export default function StudioWorkspace() {
         facts,
         defaultHandle,
         settings.ttsSpeed,
-        settings.videoStyle
+        settings.videoStyle,
+        settings.audioTrack,
+        settings.audioTrackVolume
       );
       setScript(fallback);
       setScriptNotice(
@@ -505,7 +530,9 @@ export default function StudioWorkspace() {
         preWarnings.push(...synth.warnings);
       } else {
         preWarnings.push(
-          'No Gemini API key set — browser preview voice cannot be recorded directly into MP4, so exported video track includes silent AAC audio. Add a Gemini key in Settings for embedded studio voiceover.'
+          settings.audioTrack !== 'none'
+            ? 'No Gemini API key set — exported MP4 includes your selected background beat without studio voiceover. Add a Gemini key in Settings for narrated audio.'
+            : 'No Gemini API key set — browser preview voice cannot be recorded directly into MP4, so exported video track includes silent AAC audio. Add a Gemini key in Settings for embedded studio voiceover.'
         );
       }
 
@@ -561,6 +588,24 @@ export default function StudioWorkspace() {
     (styleId: VideoStyleId) => {
       writeStoredSettings((s) => ({ ...s, videoStyle: styleId }));
       setScript((prev) => (prev ? { ...prev, videoStyle: styleId } : prev));
+      clearExportOutput();
+    },
+    [clearExportOutput]
+  );
+
+  const handleSelectAudioTrack = useCallback(
+    (trackId: AudioTrackId) => {
+      writeStoredSettings((s) => ({ ...s, audioTrack: trackId }));
+      setScript((prev) => (prev ? { ...prev, audioTrack: trackId } : prev));
+      clearExportOutput();
+    },
+    [clearExportOutput]
+  );
+
+  const handleChangeAudioVolume = useCallback(
+    (vol: number) => {
+      writeStoredSettings((s) => ({ ...s, audioTrackVolume: vol }));
+      setScript((prev) => (prev ? { ...prev, audioTrackVolume: vol } : prev));
       clearExportOutput();
     },
     [clearExportOutput]
@@ -817,12 +862,21 @@ export default function StudioWorkspace() {
               )}
             </section>
 
-            {/* Visual Style Selection Panel */}
-            <section className="rounded-2xl border border-white/10 bg-[#11131C] p-6">
+            {/* Visual Style & Background Beat Panels */}
+            <section className="flex flex-col gap-6 rounded-2xl border border-white/10 bg-[#11131C] p-6">
               <VideoStylePanel
                 selectedStyle={script?.videoStyle ?? settings.videoStyle}
                 onSelectStyle={handleSelectVideoStyle}
               />
+
+              <div className="border-t border-white/10 pt-6">
+                <AudioTrackPanel
+                  selectedTrack={script?.audioTrack ?? settings.audioTrack}
+                  volume={script?.audioTrackVolume ?? settings.audioTrackVolume}
+                  onSelectTrack={handleSelectAudioTrack}
+                  onChangeVolume={handleChangeAudioVolume}
+                />
+              </div>
             </section>
 
             {/* Step 2: Repo Facts Card */}
@@ -906,6 +960,12 @@ export default function StudioWorkspace() {
                   </span>
                   <span className="font-mono text-slate-400">
                     branch: {facts.defaultBranch}
+                  </span>
+                  <span aria-hidden="true" className="text-slate-600">
+                    ·
+                  </span>
+                  <span className="text-slate-400">
+                    updated {formatRepoUpdatedDate(facts.updatedAt)}
                   </span>
                 </div>
 
@@ -1140,6 +1200,8 @@ export default function StudioWorkspace() {
               voiceName={settings.voiceName}
               ttsSpeed={settings.ttsSpeed}
               videoStyle={settings.videoStyle}
+              audioTrack={settings.audioTrack}
+              audioTrackVolume={settings.audioTrackVolume}
             />
           </aside>
         </div>

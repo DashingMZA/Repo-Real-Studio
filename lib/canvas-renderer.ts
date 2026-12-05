@@ -1,3 +1,4 @@
+import { formatRepoUpdatedDate } from './github';
 import type {
   BackgroundTint,
   ReelScene,
@@ -585,16 +586,91 @@ function drawHookGitHubScene(
   const enter = easeOutCubic(clamp(progress / 0.14, 0, 1));
   const scale = 0.94 + 0.06 * enter;
 
+  // Start-of-video kinetic text overlays: Star count, Primary language, Last updated date
+  const overlayItems = [
+    {
+      label: `★ ${facts.stars.toLocaleString()} Stars`,
+      color: theme.chips.yellow.bg,
+      delay: 0.0,
+    },
+    {
+      label: facts.language || 'Open Source',
+      color: theme.accentPrimary,
+      delay: 0.05,
+    },
+    {
+      label: `Updated ${formatRepoUpdatedDate(facts.updatedAt)}`,
+      color: theme.accentSecondary,
+      delay: 0.1,
+    },
+  ];
+
   ctx.save();
-  ctx.translate(REEL_WIDTH / 2, 1080);
+  ctx.font = formatCanvasFont(theme, 25, 700);
+  const ovWidths = overlayItems.map((item) => ctx.measureText(item.label).width + 54);
+  const ovGap = 16;
+  const totalOvW =
+    ovWidths.reduce((sum, w) => sum + w, 0) + (overlayItems.length - 1) * ovGap;
+  const fitScale = Math.min(1, 952 / Math.max(1, totalOvW));
+  const ovY = 352;
+  const ovH = 54;
+
+  ctx.translate(REEL_WIDTH / 2, ovY);
+  ctx.scale(fitScale, fitScale);
+  let ox = -totalOvW / 2;
+
+  overlayItems.forEach((item, idx) => {
+    const itemT = easeOutCubic(clamp((progress + 0.12 - item.delay * 0.5) / 0.18, 0, 1));
+    const itemW = ovWidths[idx];
+    const slideY = (1 - itemT) * 14;
+
+    ctx.save();
+    ctx.globalAlpha = 0.25 + 0.75 * itemT;
+    ctx.translate(0, slideY);
+
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.5)';
+    ctx.shadowBlur = 18;
+    ctx.shadowOffsetY = 6;
+    ctx.fillStyle = theme.cardHeaderBg;
+    fillThemedBox(ctx, ox, -ovH / 2, itemW, ovH, 14, theme);
+    ctx.shadowColor = 'transparent';
+    strokeThemedBox(
+      ctx,
+      ox,
+      -ovH / 2,
+      itemW,
+      ovH,
+      14,
+      theme,
+      item.color,
+      theme.sketchyBorders ? 2.5 : 2
+    );
+
+    ctx.fillStyle = item.color;
+    ctx.beginPath();
+    ctx.arc(ox + 20, 0, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#F8FAFC';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(item.label, ox + 34, 1);
+    ctx.restore();
+
+    ox += itemW + ovGap;
+  });
+  ctx.restore();
+
+  ctx.save();
+  ctx.translate(REEL_WIDTH / 2, 1100);
   ctx.scale(scale, scale);
-  ctx.translate(-REEL_WIDTH / 2, -1080);
+  ctx.translate(-REEL_WIDTH / 2, -1100);
   ctx.globalAlpha = enter;
 
   const winX = 64;
-  const winY = 400;
+  const winY = 435;
   const winW = 952;
-  const winH = 1320;
+  const winH = 1285;
   const r = theme.id === 'cyberpunk' ? 12 : 32;
 
   // Browser shell

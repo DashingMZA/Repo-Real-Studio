@@ -9,6 +9,7 @@ import {
   canEncodeVideo,
 } from 'mediabunny';
 import { REEL_HEIGHT, REEL_WIDTH, renderReelFrame } from './canvas-renderer';
+import { synthesizeTrackLoopBuffer } from './music-tracks';
 import { buildWordCuesForScene } from './script-generator';
 import { createSilentAudioBuffer } from './tts';
 import { formatCanvasFont, getVideoStyleTheme } from './video-styles';
@@ -122,6 +123,26 @@ export async function exportReelToMp4({
     });
 
     const totalFrames = preparedScenes.reduce((sum, item) => sum + item.frameCount, 0);
+    const activeTrack = script.audioTrack ?? 'none';
+    const musicGain = Math.max(0, Math.min(0.6, script.audioTrackVolume ?? 0.22));
+    const musicLoopCache = new Map<number, AudioBuffer | null>();
+
+    if (activeTrack !== 'none') {
+      const sampleRates = Array.from(
+        new Set(preparedScenes.map((item) => item.buffer.sampleRate))
+      );
+      await Promise.all(
+        sampleRates.map(async (sr) => {
+          const loopBuf = await synthesizeTrackLoopBuffer(activeTrack, sr);
+          musicLoopCache.set(sr, loopBuf);
+        })
+      );
+    }
+
+    const totalReelDuration = preparedScenes.reduce(
+      (sum, item) => sum + item.frameCount * frameDuration,
+      0
+    );
 
     const sceneStatuses: SceneRenderStatus[] = preparedScenes.map((item) => ({
       sceneId: item.scene.id,
@@ -218,22 +239,45 @@ export async function exportReelToMp4({
       );
       await new Promise((r) => setTimeout(r, 0));
 
-      // Feed scene AudioBuffer (padded or trimmed cleanly to quantizedDuration if needed)
-      const targetSampleCount = Math.max(
-        1,
-        Math.round(quantizedDuration * item.buffer.sampleRate)
-      );
+      // Align scene voiceover buffer and mix continuous background beat loop if enabled
+      const sr = item.buffer.sampleRate;
+      const targetSampleCount = Math.max(1, Math.round(quantizedDuration * sr));
+      const musicLoop = activeTrack !== 'none' ? musicLoopCache.get(sr) ?? null : null;
+
       let alignedBuffer = item.buffer;
-      if (Math.abs(item.buffer.length - targetSampleCount) > 48) {
+      if (musicLoop || Math.abs(item.buffer.length - targetSampleCount) > 48) {
         alignedBuffer = offlineAudioCtx.createBuffer(
           item.buffer.numberOfChannels,
           targetSampleCount,
-          item.buffer.sampleRate
+          sr
         );
+        const startTimeOffset = sceneStartTimestamp;
+        const fadeOutStart = Math.max(0, totalReelDuration - 0.85);
+        const musicData = musicLoop ? musicLoop.getChannelData(0) : null;
+        const musicLen = musicData ? musicData.length : 0;
+
         for (let ch = 0; ch < item.buffer.numberOfChannels; ch++) {
           const src = item.buffer.getChannelData(ch);
           const dst = alignedBuffer.getChannelData(ch);
-          dst.set(src.subarray(0, Math.min(src.length, dst.length)));
+          const copyLen = Math.min(src.length, dst.length);
+          dst.set(src.subarray(0, copyLen));
+
+          if (musicData && musicLen > 0) {
+            const globalSampleStart = Math.round(startTimeOffset * sr);
+            for (let i = 0; i < targetSampleCount; i++) {
+              const absSec = startTimeOffset + i / sr;
+              let env = 1;
+              if (absSec > fadeOutStart && totalReelDuration > fadeOutStart) {
+                env = Math.max(
+                  0,
+                  1 - (absSec - fadeOutStart) / (totalReelDuration - fadeOutStart)
+                );
+              }
+              const loopSample = musicData[(globalSampleStart + i) % musicLen];
+              const mixed = dst[i] + loopSample * musicGain * env;
+              dst[i] = Math.max(-0.98, Math.min(0.98, mixed));
+            }
+          }
         }
       }
       await audioSource.add(alignedBuffer);
