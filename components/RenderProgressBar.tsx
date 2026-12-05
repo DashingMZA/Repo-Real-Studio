@@ -156,7 +156,7 @@ export default function RenderProgressBar({
                   ? 'bg-emerald-400'
                   : 'bg-amber-400'
                 : scene.stage === 'rendering' || scene.stage === 'audio'
-                ? 'bg-amber-300'
+                ? 'bg-amber-300 animate-pulse'
                 : 'bg-transparent';
 
             return (

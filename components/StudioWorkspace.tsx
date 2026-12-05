@@ -431,21 +431,21 @@ export default function StudioWorkspace() {
       let activeClips = audioClips;
       const preWarnings: string[] = [];
 
-      if (settings.geminiApiKey.trim()) {
-        setRenderProgress({
-          phase: 'preparing-audio',
-          currentSceneIndex: 1,
-          totalScenes: script.scenes.length,
-          currentSceneTitle: script.scenes[0]?.title ?? 'Preparing audio...',
-          percent: 1,
-          renderedFrames: 0,
-          totalFrames: initialTotalFrames,
-          elapsedSeconds: 0,
-          etaSeconds: null,
-          scenes: initialStatuses,
-          warnings: [],
-        });
+      setRenderProgress({
+        phase: settings.geminiApiKey.trim() ? 'preparing-audio' : 'rendering-frames',
+        currentSceneIndex: 1,
+        totalScenes: script.scenes.length,
+        currentSceneTitle: script.scenes[0]?.title ?? 'Initializing encoder...',
+        percent: 0,
+        renderedFrames: 0,
+        totalFrames: initialTotalFrames,
+        elapsedSeconds: 0,
+        etaSeconds: null,
+        scenes: initialStatuses,
+        warnings: [],
+      });
 
+      if (settings.geminiApiKey.trim()) {
         const synth = await synthesizeAllGeminiAudio(script, false, {
           abortSignal: abortCtrl.signal,
           onSceneStart: (sceneIndex, scene) => {
@@ -459,11 +459,7 @@ export default function StudioWorkspace() {
                 sceneId: s.id,
                 title: s.title,
                 stage:
-                  idx < sceneIndex
-                    ? ('pending' as const)
-                    : idx === sceneIndex
-                    ? ('audio' as const)
-                    : ('pending' as const),
+                  idx === sceneIndex ? ('audio' as const) : ('pending' as const),
                 progressPercent: idx === sceneIndex ? 50 : 0,
                 frameCount: Math.max(1, Math.round(dur * 30)),
                 renderedFrames: 0,

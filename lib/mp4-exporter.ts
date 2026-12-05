@@ -205,6 +205,13 @@ export async function exportReelToMp4({
       sceneStatuses[sIdx].stage = 'rendering';
       sceneStatuses[sIdx].progressPercent = 0;
       sceneStatuses[sIdx].renderedFrames = 0;
+      emitProgress(
+        'rendering-frames',
+        sIdx + 1,
+        item.scene.title,
+        Math.min(95, Math.round((globalFrame / totalFrames) * 95))
+      );
+      await new Promise((r) => setTimeout(r, 0));
 
       // Feed scene AudioBuffer (padded or trimmed cleanly to quantizedDuration if needed)
       const targetSampleCount = Math.max(
@@ -252,7 +259,7 @@ export async function exportReelToMp4({
           (sceneRendered / sceneFrameCount) * 100
         );
 
-        if (f % 4 === 0 || f === sceneFrameCount - 1) {
+        if (f === 0 || f % 4 === 0 || f === sceneFrameCount - 1) {
           if (f === sceneFrameCount - 1) {
             sceneStatuses[sIdx].stage = 'done';
             sceneStatuses[sIdx].progressPercent = 100;
