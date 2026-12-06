@@ -111,6 +111,15 @@ export interface SceneAudioClip {
   warning?: string;
 }
 
+export interface SceneBackgroundImage {
+  sceneId: string;
+  dataUrl: string;
+  conceptSummary: string;
+  readmeKeywords: string[];
+  source: 'gemini-hydrogen' | 'readme-svg-engine';
+  styleId: VideoStyleId;
+}
+
 export interface StudioSettings {
   geminiApiKey: string;
   githubToken: string;
@@ -120,6 +129,7 @@ export interface StudioSettings {
   audioTrack: AudioTrackId;
   audioTrackVolume: number;
   exportResolution: ExportResolutionId;
+  backgroundArtOpacity: number;
 }
 
 export type GeminiVoiceName = 'Kore' | 'Puck' | 'Fenrir' | 'Charon';

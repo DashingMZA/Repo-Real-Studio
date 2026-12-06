@@ -11,6 +11,10 @@ import {
 import { renderReelFrame } from './canvas-renderer';
 import { getExportResolutionPreset } from './export-presets';
 import { synthesizeTrackLoopBuffer } from './music-tracks';
+import {
+  getCachedBackgroundImage,
+  preloadSceneBackgroundImages,
+} from './readme-illustrator';
 import { buildWordCuesForScene } from './script-generator';
 import { createSilentAudioBuffer } from './tts';
 import { formatCanvasFont, getVideoStyleTheme } from './video-styles';
@@ -20,6 +24,7 @@ import type {
   RenderProgress,
   RepoFacts,
   SceneAudioClip,
+  SceneBackgroundImage,
   SceneRenderStatus,
 } from './types';
 
@@ -27,6 +32,8 @@ export interface ExportMp4Options {
   script: ReelScript;
   facts: RepoFacts;
   audioClips: Record<string, SceneAudioClip>;
+  sceneBackgrounds?: Record<string, SceneBackgroundImage>;
+  backgroundArtOpacity?: number;
   resolution?: ExportResolutionId;
   onProgress: (progress: RenderProgress) => void;
   abortSignal?: AbortSignal;
@@ -50,6 +57,8 @@ export async function exportReelToMp4({
   script,
   facts,
   audioClips,
+  sceneBackgrounds,
+  backgroundArtOpacity = 0.58,
   resolution = '1080p',
   onProgress,
   abortSignal,
@@ -88,7 +97,7 @@ export async function exportReelToMp4({
     );
   }
 
-  // Ensure fonts (including selected video style font) are loaded so Canvas text matches preview
+  // Ensure fonts and custom README background illustrations are loaded before frame rendering
   if (typeof document !== 'undefined' && 'fonts' in document) {
     const theme = getVideoStyleTheme(script.videoStyle);
     await Promise.allSettled([
@@ -96,6 +105,7 @@ export async function exportReelToMp4({
       document.fonts.load(formatCanvasFont(theme, 58)),
     ]);
   }
+  await preloadSceneBackgroundImages(sceneBackgrounds);
 
   const canvas = document.createElement('canvas');
   canvas.width = preset.width;
@@ -306,6 +316,9 @@ export async function exportReelToMp4({
         const localTime = f * frameDuration;
         const timestamp = sceneStartTimestamp + localTime;
 
+        const bgMeta = sceneBackgrounds?.[item.scene.id];
+        const bgImg = getCachedBackgroundImage(bgMeta?.dataUrl);
+
         renderReelFrame(ctx, {
           script,
           facts,
@@ -313,6 +326,8 @@ export async function exportReelToMp4({
           wordCues: item.wordCues,
           localTime,
           sceneDuration: quantizedDuration,
+          backgroundImage: bgImg,
+          backgroundOpacity: backgroundArtOpacity,
         });
 
         await videoSource.add(timestamp, frameDuration);

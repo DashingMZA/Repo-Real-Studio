@@ -22,6 +22,7 @@ import {
   Sparkles,
   Wand2,
 } from 'lucide-react';
+import BackgroundArtPanel from './BackgroundArtPanel';
 import PreviewPlayer, { type PreviewPlayerHandle } from './PreviewPlayer';
 import RenderProgressBar from './RenderProgressBar';
 import SceneEditor from './SceneEditor';
@@ -31,6 +32,10 @@ import AudioTrackPanel from './AudioTrackPanel';
 import { EXPORT_RESOLUTIONS, getExportResolutionPreset } from '@/lib/export-presets';
 import { fetchGitHubRepoFacts, formatRepoUpdatedDate } from '@/lib/github';
 import { exportReelToMp4 } from '@/lib/mp4-exporter';
+import {
+  generateReadmeVectorBackground,
+  preloadSceneBackgroundImages,
+} from '@/lib/readme-illustrator';
 import {
   buildTemplateScript,
   generateScriptWithGemini,
@@ -45,6 +50,7 @@ import type {
   RenderProgress,
   RepoFacts,
   SceneAudioClip,
+  SceneBackgroundImage,
   StudioSettings,
   VideoStyleId,
 } from '@/lib/types';
@@ -60,6 +66,7 @@ const DEFAULT_SETTINGS: StudioSettings = {
   audioTrack: 'lofi-chill',
   audioTrackVolume: 0.22,
   exportResolution: '1080p',
+  backgroundArtOpacity: 0.58,
 };
 
 let cachedRawSettings: string | null = null;
@@ -123,6 +130,12 @@ function readStoredSettings(): StudioSettings {
         parsed.exportResolution === '4k'
           ? parsed.exportResolution
           : '1080p',
+      backgroundArtOpacity:
+        typeof parsed.backgroundArtOpacity === 'number' &&
+        parsed.backgroundArtOpacity >= 0.2 &&
+        parsed.backgroundArtOpacity <= 0.85
+          ? parsed.backgroundArtOpacity
+          : 0.58,
     };
     return cachedParsedSettings;
   } catch {
@@ -228,9 +241,20 @@ export default function StudioWorkspace() {
   const [renderProgress, setRenderProgress] = useState<RenderProgress | null>(null);
   const [mp4Result, setMp4Result] = useState<CompletedMp4Info | null>(null);
 
+  const [sceneBackgrounds, setSceneBackgrounds] = useState<
+    Record<string, SceneBackgroundImage>
+  >({});
+  const [isGeneratingBgArt, setIsGeneratingBgArt] = useState(false);
+  const [regeneratingBgSceneId, setRegeneratingBgSceneId] = useState<string | null>(
+    null
+  );
+  const [bgArtStatus, setBgArtStatus] = useState<string | null>(null);
+  const [bgArtError, setBgArtError] = useState<string | null>(null);
+
   const previewPlayerRef = useRef<PreviewPlayerHandle | null>(null);
   const renderAbortRef = useRef<AbortController | null>(null);
   const mp4UrlRef = useRef<string | null>(null);
+  const bgVariantCounterRef = useRef(1);
 
   // Hydrate shared direct-link parameters (?repo=...&style=...&track=...&res=...) on mount
   useEffect(() => {
@@ -339,11 +363,17 @@ export default function StudioWorkspace() {
       setScript(null);
       setAudioClips({});
       setAudioTextSnapshot({});
+      setSceneBackgrounds({});
+      setBgArtStatus(null);
+      setBgArtError(null);
       previewPlayerRef.current?.reset();
     } catch (err) {
       setFacts(null);
       setScript(null);
       setAudioClips({});
+      setSceneBackgrounds({});
+      setBgArtStatus(null);
+      setBgArtError(null);
       previewPlayerRef.current?.reset();
       setRepoError(err instanceof Error ? err.message : 'Failed to load repository.');
     } finally {
@@ -358,6 +388,9 @@ export default function StudioWorkspace() {
     setAudioClips({});
     setAudioTextSnapshot({});
     setAudioWarnings([]);
+    setSceneBackgrounds({});
+    setBgArtStatus(null);
+    setBgArtError(null);
     clearExportOutput();
     previewPlayerRef.current?.reset();
 
@@ -609,6 +642,8 @@ export default function StudioWorkspace() {
         script,
         facts,
         audioClips: activeClips,
+        sceneBackgrounds,
+        backgroundArtOpacity: settings.backgroundArtOpacity,
         resolution: settings.exportResolution,
         abortSignal: abortCtrl.signal,
         startTimeMs: exportStartMs,
@@ -657,6 +692,170 @@ export default function StudioWorkspace() {
       renderAbortRef.current = null;
     }
   };
+
+  const handleGenerateGeminiBackgrounds = useCallback(async () => {
+    if (!facts || !script || isGeneratingBgArt) return;
+    setIsGeneratingBgArt(true);
+    setBgArtError(null);
+    clearExportOutput();
+
+    const batchSize = 3;
+    const accumulated: Record<string, SceneBackgroundImage> = {};
+    const seed = bgVariantCounterRef.current++;
+
+    try {
+      for (let i = 0; i < script.scenes.length; i += batchSize) {
+        const batch = script.scenes.slice(i, i + batchSize);
+        const startNum = i + 1;
+        const endNum = Math.min(script.scenes.length, i + batch.length);
+        setBgArtStatus(
+          `Generating Gemini README artwork for scenes ${startNum}–${endNum} of ${script.scenes.length}...`
+        );
+
+        const res = await fetch('/api/scene-backgrounds', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            facts,
+            scenes: batch,
+            videoStyle: script.videoStyle,
+            variantSeed: seed,
+          }),
+        });
+
+        const payload = (await res.json()) as {
+          illustrations?: SceneBackgroundImage[];
+          error?: string;
+        };
+
+        if (!res.ok) {
+          throw new Error(payload.error || `Illustration API returned HTTP ${res.status}.`);
+        }
+
+        const items = payload.illustrations ?? [];
+        const batchMap: Record<string, SceneBackgroundImage> = {};
+        for (const item of items) {
+          accumulated[item.sceneId] = item;
+          batchMap[item.sceneId] = item;
+        }
+        await preloadSceneBackgroundImages(batchMap);
+        setSceneBackgrounds((prev) => ({ ...prev, ...batchMap }));
+      }
+
+      setBgArtStatus(
+        `Generated ${Object.keys(accumulated).length} custom README scene illustrations with Gemini.`
+      );
+    } catch (err) {
+      setBgArtError(
+        err instanceof Error ? err.message : 'Failed to generate Gemini scene illustrations.'
+      );
+      setBgArtStatus(null);
+    } finally {
+      setIsGeneratingBgArt(false);
+    }
+  }, [facts, script, isGeneratingBgArt, clearExportOutput]);
+
+  const handleGenerateLocalVectorBackgrounds = useCallback(async () => {
+    if (!facts || !script || isGeneratingBgArt) return;
+    setBgArtError(null);
+    clearExportOutput();
+    const seed = bgVariantCounterRef.current++;
+    const nextMap: Record<string, SceneBackgroundImage> = {};
+    for (const scene of script.scenes) {
+      nextMap[scene.id] = generateReadmeVectorBackground(
+        facts,
+        scene,
+        script.videoStyle,
+        seed
+      );
+    }
+    await preloadSceneBackgroundImages(nextMap);
+    setSceneBackgrounds(nextMap);
+    setBgArtStatus(
+      `Generated ${script.scenes.length} bespoke README vector illustrations.`
+    );
+  }, [facts, script, isGeneratingBgArt, clearExportOutput]);
+
+  const handleRegenerateSingleBackground = useCallback(
+    async (sceneId: string) => {
+      if (!facts || !script || isGeneratingBgArt || regeneratingBgSceneId) return;
+      const targetScene = script.scenes.find((s) => s.id === sceneId);
+      if (!targetScene) return;
+
+      const existing = sceneBackgrounds[sceneId];
+      const seed = bgVariantCounterRef.current++;
+      setRegeneratingBgSceneId(sceneId);
+      setBgArtError(null);
+      clearExportOutput();
+
+      try {
+        if (existing?.source === 'gemini-hydrogen') {
+          const res = await fetch('/api/scene-backgrounds', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              facts,
+              scenes: [targetScene],
+              videoStyle: script.videoStyle,
+              variantSeed: seed,
+            }),
+          });
+          const payload = (await res.json()) as {
+            illustrations?: SceneBackgroundImage[];
+            error?: string;
+          };
+          if (!res.ok) {
+            throw new Error(payload.error || `Illustration API returned HTTP ${res.status}.`);
+          }
+          const item = payload.illustrations?.[0];
+          if (item) {
+            await preloadSceneBackgroundImages({ [sceneId]: item });
+            setSceneBackgrounds((prev) => ({ ...prev, [sceneId]: item }));
+            setBgArtStatus(`Regenerated illustration for "${targetScene.title}".`);
+          }
+        } else {
+          const item = generateReadmeVectorBackground(
+            facts,
+            targetScene,
+            script.videoStyle,
+            seed
+          );
+          await preloadSceneBackgroundImages({ [sceneId]: item });
+          setSceneBackgrounds((prev) => ({ ...prev, [sceneId]: item }));
+          setBgArtStatus(`Updated README vector artwork for "${targetScene.title}".`);
+        }
+      } catch (err) {
+        setBgArtError(
+          err instanceof Error ? err.message : 'Failed to regenerate scene background.'
+        );
+      } finally {
+        setRegeneratingBgSceneId(null);
+      }
+    },
+    [
+      facts,
+      script,
+      sceneBackgrounds,
+      isGeneratingBgArt,
+      regeneratingBgSceneId,
+      clearExportOutput,
+    ]
+  );
+
+  const handleClearBackgrounds = useCallback(() => {
+    setSceneBackgrounds({});
+    setBgArtStatus(null);
+    setBgArtError(null);
+    clearExportOutput();
+  }, [clearExportOutput]);
+
+  const handleChangeBackgroundOpacity = useCallback(
+    (opacity: number) => {
+      writeStoredSettings((s) => ({ ...s, backgroundArtOpacity: opacity }));
+      clearExportOutput();
+    },
+    [clearExportOutput]
+  );
 
   const handleSelectVideoStyle = useCallback(
     (styleId: VideoStyleId) => {
@@ -1171,6 +1370,27 @@ export default function StudioWorkspace() {
                   </div>
                 )}
 
+                <BackgroundArtPanel
+                  facts={facts}
+                  script={script}
+                  backgrounds={sceneBackgrounds}
+                  opacity={settings.backgroundArtOpacity}
+                  isGenerating={isGeneratingBgArt}
+                  regeneratingSceneId={regeneratingBgSceneId}
+                  statusMessage={bgArtStatus}
+                  errorMessage={bgArtError}
+                  onGenerateWithGemini={() => void handleGenerateGeminiBackgrounds()}
+                  onGenerateLocalVector={() => void handleGenerateLocalVectorBackgrounds()}
+                  onRegenerateScene={(sceneId) =>
+                    void handleRegenerateSingleBackground(sceneId)
+                  }
+                  onClearAll={handleClearBackgrounds}
+                  onChangeOpacity={handleChangeBackgroundOpacity}
+                  onJumpToScene={(sceneId) =>
+                    previewPlayerRef.current?.jumpToScene(sceneId)
+                  }
+                />
+
                 <SceneEditor
                   script={script}
                   audioClips={audioClips}
@@ -1327,6 +1547,8 @@ export default function StudioWorkspace() {
               script={script}
               facts={facts}
               audioClips={audioClips}
+              sceneBackgrounds={sceneBackgrounds}
+              backgroundArtOpacity={settings.backgroundArtOpacity}
               hasGeminiKey={hasGeminiKey}
               voiceName={settings.voiceName}
               ttsSpeed={settings.ttsSpeed}

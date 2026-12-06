@@ -1711,6 +1711,37 @@ export interface FrameRenderContext {
   wordCues: WordCue[];
   localTime: number;
   sceneDuration: number;
+  backgroundImage?: HTMLImageElement | null;
+  backgroundOpacity?: number;
+}
+
+function drawCustomSceneBackdrop(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  progress: number,
+  opacity: number,
+  theme: VideoStyleTheme
+) {
+  const scale = 1.02 + progress * 0.045;
+  const drawW = REEL_WIDTH * scale;
+  const drawH = REEL_HEIGHT * scale;
+  const dx = (REEL_WIDTH - drawW) / 2;
+  const dy = (REEL_HEIGHT - drawH) / 2 - progress * 16;
+
+  ctx.save();
+  ctx.globalAlpha = clamp(opacity, 0.15, 0.92);
+  ctx.drawImage(img, dx, dy, drawW, drawH);
+
+  // Subtle readability scrim: keeps top/caption areas high-contrast without hiding artwork
+  const scrim = ctx.createLinearGradient(0, 0, 0, REEL_HEIGHT);
+  scrim.addColorStop(0, 'rgba(8, 10, 18, 0.36)');
+  scrim.addColorStop(0.24, 'rgba(8, 10, 18, 0.08)');
+  scrim.addColorStop(0.72, 'rgba(8, 10, 18, 0.16)');
+  scrim.addColorStop(1, `${theme.bgBase}CC`);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = scrim;
+  ctx.fillRect(0, 0, REEL_WIDTH, REEL_HEIGHT);
+  ctx.restore();
 }
 
 /**
@@ -1756,7 +1787,16 @@ export function renderReelFrame(
   ctx: CanvasRenderingContext2D,
   input: FrameRenderContext
 ) {
-  const { script, facts, scene, wordCues, localTime, sceneDuration } = input;
+  const {
+    script,
+    facts,
+    scene,
+    wordCues,
+    localTime,
+    sceneDuration,
+    backgroundImage,
+    backgroundOpacity = 0.58,
+  } = input;
   const theme = getVideoStyleTheme(script.videoStyle);
   const progress = clamp(localTime / Math.max(0.1, sceneDuration), 0, 1);
   const scaleX = ctx.canvas.width / REEL_WIDTH || 1;
@@ -1765,6 +1805,10 @@ export function renderReelFrame(
   ctx.save();
   ctx.scale(scaleX, scaleY);
   drawBackground(ctx, scene.backgroundTint, localTime, theme);
+
+  if (backgroundImage && backgroundImage.complete && backgroundImage.naturalWidth > 0) {
+    drawCustomSceneBackdrop(ctx, backgroundImage, progress, backgroundOpacity, theme);
+  }
 
   if (scene.kind === 'hook') {
     drawHookGitHubScene(ctx, facts, progress, theme);

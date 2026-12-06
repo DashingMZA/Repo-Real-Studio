@@ -24,6 +24,10 @@ import {
 } from '@/lib/canvas-renderer';
 import { buildWordCuesForScene } from '@/lib/script-generator';
 import { getAudioTrackMeta, synthesizeTrackLoopBuffer } from '@/lib/music-tracks';
+import {
+  getCachedBackgroundImage,
+  preloadSceneBackgroundImages,
+} from '@/lib/readme-illustrator';
 import { speakTextWithBrowserVoice, stopBrowserVoice } from '@/lib/tts';
 import { formatCanvasFont, getVideoStyleTheme } from '@/lib/video-styles';
 import type {
@@ -32,6 +36,7 @@ import type {
   ReelScript,
   RepoFacts,
   SceneAudioClip,
+  SceneBackgroundImage,
   VideoStyleId,
 } from '@/lib/types';
 
@@ -44,6 +49,8 @@ interface PreviewPlayerProps {
   script: ReelScript | null;
   facts: RepoFacts | null;
   audioClips: Record<string, SceneAudioClip>;
+  sceneBackgrounds?: Record<string, SceneBackgroundImage>;
+  backgroundArtOpacity?: number;
   hasGeminiKey: boolean;
   voiceName: GeminiVoiceName;
   ttsSpeed: number;
@@ -73,6 +80,8 @@ const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
       script,
       facts,
       audioClips,
+      sceneBackgrounds,
+      backgroundArtOpacity = 0.58,
       hasGeminiKey,
       voiceName,
       ttsSpeed,
@@ -180,6 +189,9 @@ const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
         const scene = script.scenes[seg.sceneIndex];
         const localTime = Math.max(0, clamped - seg.start);
 
+        const bgMeta = sceneBackgrounds?.[scene.id];
+        const bgImg = getCachedBackgroundImage(bgMeta?.dataUrl);
+
         renderReelFrame(ctx, {
           script,
           facts,
@@ -187,14 +199,25 @@ const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
           wordCues: wordCuesByScene[scene.id] ?? [],
           localTime,
           sceneDuration: seg.duration,
+          backgroundImage: bgImg,
+          backgroundOpacity: backgroundArtOpacity,
         });
       },
-      [script, facts, segments, totalDuration, wordCuesByScene, videoStyle]
+      [
+        script,
+        facts,
+        segments,
+        totalDuration,
+        wordCuesByScene,
+        videoStyle,
+        sceneBackgrounds,
+        backgroundArtOpacity,
+      ]
     );
 
     const activeStyleId = script?.videoStyle ?? videoStyle;
 
-    // Draw current canvas frame whenever inputs update and ensure theme webfont is loaded
+    // Draw current canvas frame whenever inputs update and ensure theme webfont + scene artwork load
     useEffect(() => {
       drawAtTime(playheadRef.current);
 
@@ -211,10 +234,18 @@ const PreviewPlayer = forwardRef<PreviewPlayerHandle, PreviewPlayerProps>(
           .catch(() => {});
       }
 
+      if (sceneBackgrounds && Object.keys(sceneBackgrounds).length > 0) {
+        void preloadSceneBackgroundImages(sceneBackgrounds).then(() => {
+          if (!cancelled) {
+            drawAtTime(playheadRef.current);
+          }
+        });
+      }
+
       return () => {
         cancelled = true;
       };
-    }, [drawAtTime, activeStyleId]);
+    }, [drawAtTime, activeStyleId, sceneBackgrounds]);
 
     const activeAudioTrack = script?.audioTrack ?? audioTrack;
     const activeTrackVolume = script?.audioTrackVolume ?? audioTrackVolume;
